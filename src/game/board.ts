@@ -11,6 +11,10 @@ export function cellKey(cell: SurfaceCell): string {
   return `${cell.face}:${cell.u}:${cell.v}`;
 }
 
+export function cellIndex(gridSize: number, cell: SurfaceCell): number {
+  return (cell.face * gridSize + cell.u) * gridSize + cell.v;
+}
+
 export function buildOccupancyMap(arrows: readonly SurfaceArrow[]): Map<string, number> {
   const map = new Map<string, number>();
   for (const arrow of arrows) {
@@ -155,14 +159,42 @@ export function listClearableArrows(
   gridSize: number,
   arrows: readonly SurfaceArrow[]
 ): SurfaceArrow[] {
-  const occ = buildOccupancyMap(arrows);
+  const occ = new Int32Array(6 * gridSize * gridSize);
+  for (const arrow of arrows) {
+    for (const cell of arrow.cells) {
+      occ[cellIndex(gridSize, cell)] = arrow.id;
+    }
+  }
   const clearable: SurfaceArrow[] = [];
   for (const arrow of arrows) {
-    if (castArrowEscapeDirect(gridSize, arrow, occ).clear) {
+    if (isRayClearFast(gridSize, arrow, occ)) {
       clearable.push(arrow);
     }
   }
   return clearable;
+}
+
+export function countInitialFreeArrows(
+  gridSize: number,
+  arrows: readonly SurfaceArrow[]
+): number {
+  return listClearableArrows(gridSize, arrows).length;
+}
+
+function isRayClearFast(gridSize: number, arrow: SurfaceArrow, occ: Int32Array): boolean {
+  const head = arrow.cells[arrow.cells.length - 1]!;
+  const [du, dv] = LOCAL_DIR_DELTAS[arrow.headDir]!;
+  const faceOffset = head.face * gridSize * gridSize;
+  let u = head.u + du;
+  let v = head.v + dv;
+  while (u >= 0 && u < gridSize && v >= 0 && v < gridSize) {
+    if (occ[faceOffset + u * gridSize + v] !== 0) {
+      return false;
+    }
+    u += du;
+    v += dv;
+  }
+  return true;
 }
 
 /**
@@ -173,33 +205,37 @@ export function solvePeelOrder(
   gridSize: number,
   arrows: readonly SurfaceArrow[]
 ): number[] | null {
-  const remaining = new Map<number, SurfaceArrow>();
-  const occ = new Map<string, number>();
+  const totalCells = 6 * gridSize * gridSize;
+  const occ = new Int32Array(totalCells);
+  const sorted = [...arrows].sort((a, b) => a.id - b.id);
+  const active = new Uint8Array(sorted.length);
 
-  for (const arrow of arrows) {
-    remaining.set(arrow.id, arrow);
+  for (let i = 0; i < sorted.length; i++) {
+    const arrow = sorted[i]!;
+    active[i] = 1;
     for (const cell of arrow.cells) {
-      const k = cellKey(cell);
-      if (occ.has(k)) {
+      const idx = cellIndex(gridSize, cell);
+      if (occ[idx] !== 0) {
         // Overlapping cells are invalid boards
         return null;
       }
-      occ.set(k, arrow.id);
+      occ[idx] = arrow.id;
     }
   }
 
   const order: number[] = [];
-  while (remaining.size > 0) {
+  let remainingCount = sorted.length;
+  while (remainingCount > 0) {
     let progressed = false;
-    const ids = Array.from(remaining.keys()).sort((a, b) => a - b);
-    for (const id of ids) {
-      const arrow = remaining.get(id);
-      if (!arrow) continue;
-      if (castArrowEscapeDirect(gridSize, arrow, occ).clear) {
-        order.push(id);
-        remaining.delete(id);
+    for (let i = 0; i < sorted.length; i++) {
+      if (active[i] === 0) continue;
+      const arrow = sorted[i]!;
+      if (isRayClearFast(gridSize, arrow, occ)) {
+        order.push(arrow.id);
+        active[i] = 0;
+        remainingCount--;
         for (const cell of arrow.cells) {
-          occ.delete(cellKey(cell));
+          occ[cellIndex(gridSize, cell)] = 0;
         }
         progressed = true;
       }
@@ -221,30 +257,39 @@ export function verifyBoardSolvable(gridSize: number, arrows: readonly SurfaceAr
  * (higher wave count = deeper interlocking dependency chain).
  */
 export function countPeelWaves(gridSize: number, arrows: readonly SurfaceArrow[]): number {
-  const remaining = new Map<number, SurfaceArrow>();
-  const occ = new Map<string, number>();
-  for (const arrow of arrows) {
-    remaining.set(arrow.id, arrow);
+  const totalCells = 6 * gridSize * gridSize;
+  const occ = new Int32Array(totalCells);
+  const active = new Uint8Array(arrows.length);
+
+  for (let i = 0; i < arrows.length; i++) {
+    const arrow = arrows[i]!;
+    active[i] = 1;
     for (const cell of arrow.cells) {
-      occ.set(cellKey(cell), arrow.id);
+      const idx = cellIndex(gridSize, cell);
+      if (occ[idx] !== 0) return -1;
+      occ[idx] = arrow.id;
     }
   }
 
+  let remainingCount = arrows.length;
   let waves = 0;
-  while (remaining.size > 0) {
-    const waveIds: number[] = [];
-    for (const arrow of remaining.values()) {
-      if (castArrowEscapeDirect(gridSize, arrow, occ).clear) {
-        waveIds.push(arrow.id);
+  const waveIndices: number[] = [];
+
+  while (remainingCount > 0) {
+    waveIndices.length = 0;
+    for (let i = 0; i < arrows.length; i++) {
+      if (active[i] === 0) continue;
+      if (isRayClearFast(gridSize, arrows[i]!, occ)) {
+        waveIndices.push(i);
       }
     }
-    if (waveIds.length === 0) return -1;
+    if (waveIndices.length === 0) return -1;
     waves++;
-    for (const id of waveIds) {
-      const arrow = remaining.get(id)!;
-      remaining.delete(id);
-      for (const cell of arrow.cells) {
-        occ.delete(cellKey(cell));
+    for (const i of waveIndices) {
+      active[i] = 0;
+      remainingCount--;
+      for (const cell of arrows[i]!.cells) {
+        occ[cellIndex(gridSize, cell)] = 0;
       }
     }
   }

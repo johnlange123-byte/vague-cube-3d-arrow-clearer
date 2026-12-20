@@ -21,6 +21,9 @@
   /* Semantic */
   --ok-ink: #27684b;
   --ok-soft: rgba(39, 104, 75, 0.11);
+  --danger-ink: #c92b2b;
+  --danger-pip: #c94632;
+  --danger-soft: rgba(201, 43, 43, 0.1);
 
   /* Geometry & timing */
   --radius-control: 10px;
@@ -120,14 +123,8 @@ button:disabled {
   gap: 8px;
 }
 
-.stage-identity {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
 .stage-title {
+  min-width: 0;
   font-size: 15px;
   font-weight: 600;
   color: var(--ink-primary);
@@ -136,18 +133,95 @@ button:disabled {
   text-overflow: ellipsis;
 }
 
+.hud-meta-row {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 .stage-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   font-size: 12px;
   font-weight: 500;
   color: var(--ink-secondary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .meta-sep {
   color: var(--ink-muted);
+}
+
+/* Tactile 5-pip error / tries indicator */
+.error-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background-color: rgba(27, 30, 36, 0.04);
+}
+
+.error-pip {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background-color: var(--danger-pip);
+  border: 1.5px solid var(--danger-pip);
+  transition: background-color 180ms var(--ease), border-color 180ms var(--ease), transform 180ms var(--ease);
+}
+
+.error-pip.is-lost {
+  background-color: transparent;
+  border-color: rgba(27, 30, 36, 0.24);
+  transform: scale(0.86);
+}
+
+.error-pip.is-breaking {
+  animation: pip-break 340ms var(--ease);
+}
+
+.error-pips.is-danger .error-pip:not(.is-lost) {
+  background-color: var(--danger-ink);
+  border-color: var(--danger-ink);
+}
+
+.error-pips.is-shaking {
+  animation: pips-shake 340ms var(--ease);
+}
+
+@keyframes pips-shake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-4px);
+  }
+  45% {
+    transform: translateX(4px);
+  }
+  70% {
+    transform: translateX(-2px);
+  }
+}
+
+@keyframes pip-break {
+  0% {
+    transform: scale(1.38);
+    background-color: var(--danger-ink);
+    border-color: var(--danger-ink);
+  }
+  100% {
+    transform: scale(0.86);
+    background-color: transparent;
+    border-color: rgba(27, 30, 36, 0.24);
+  }
 }
 
 .top-actions {
@@ -520,6 +594,22 @@ button:disabled {
   font-size: 12px;
   font-weight: 500;
   color: var(--ok-ink);
+}
+
+.fail-kicker {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--danger-ink);
+}
+
+.fail-sub {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.win-stats.is-two-col {
+  grid-template-columns: repeat(2, 1fr);
 }
 
 .win-title {

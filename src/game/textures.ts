@@ -24,8 +24,8 @@ function roundedRectPath(
 }
 
 /**
- * Generates and caches clean warm-alabaster N x N recessed grid textures for the
- * solid cube core so straight escape rays along every row/column read effortlessly.
+ * Generates and caches crisp matte warm-alabaster N x N face grid textures
+ * calibrated for high-contrast flat 2D ink arrows from 4x4 through 10x10 density.
  */
 export class CubeCoreTextureCache {
   private readonly maxAnisotropy: number;
@@ -39,22 +39,21 @@ export class CubeCoreTextureCache {
     const existing = this.cache.get(gridSize);
     if (existing) return existing;
 
-    const size = 512;
+    const size = 1024;
     const canvas = document.createElement('canvas');
     canvas.width = size;
     canvas.height = size;
     const ctx = canvas.getContext('2d');
 
     if (ctx) {
-      // Base matte warm alabaster porcelain
+      // Base matte warm alabaster skin
       ctx.fillStyle = CUBE_CORE_BASE_HEX;
       ctx.fillRect(0, 0, size, size);
 
       const cellPx = size / gridSize;
-      const pad = Math.max(3, cellPx * 0.065);
-      const cornerR = Math.max(4, cellPx * 0.13);
+      const pad = Math.max(3, cellPx * (gridSize >= 8 ? 0.045 : 0.055));
+      const cornerR = Math.max(4, cellPx * 0.1);
 
-      // Subtle recessed tile wells per grid cell
       for (let gx = 0; gx < gridSize; gx++) {
         for (let gy = 0; gy < gridSize; gy++) {
           const x = gx * cellPx + pad;
@@ -67,23 +66,23 @@ export class CubeCoreTextureCache {
           ctx.fill();
 
           ctx.strokeStyle = CUBE_CORE_GRID_HEX;
-          ctx.lineWidth = Math.max(1.5, cellPx * 0.018);
+          ctx.lineWidth = Math.max(1.5, cellPx * 0.015);
           ctx.stroke();
 
-          // Tiny subtle center dot helps eyes align long straight escape rays on empty cells
+          // Subtle center alignment dot for tracing long straight escape rays
           const cx = gx * cellPx + cellPx * 0.5;
           const cy = gy * cellPx + cellPx * 0.5;
           ctx.beginPath();
-          ctx.arc(cx, cy, Math.max(1.8, cellPx * 0.032), 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(130, 122, 108, 0.22)';
+          ctx.arc(cx, cy, Math.max(2.2, cellPx * 0.026), 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(130, 122, 108, 0.24)';
           ctx.fill();
         }
       }
 
-      // Clean perimeter framing hairline near the face bevel
-      ctx.strokeStyle = 'rgba(165, 155, 138, 0.35)';
-      ctx.lineWidth = 3;
-      ctx.strokeRect(1.5, 1.5, size - 3, size - 3);
+      // Clean face perimeter border so adjacent cube edges read crisply
+      ctx.strokeStyle = 'rgba(148, 138, 122, 0.42)';
+      ctx.lineWidth = 5;
+      ctx.strokeRect(2.5, 2.5, size - 5, size - 5);
     }
 
     const texture = new THREE.CanvasTexture(canvas);

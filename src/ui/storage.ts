@@ -1,4 +1,5 @@
 import {
+  MAX_ERRORS,
   SAVE_SCHEMA_VERSION,
   SAVE_STORAGE_KEY,
   type SaveData,
@@ -41,7 +42,8 @@ function sanitizeRunState(raw: unknown): SavedRunState | null {
   const stageId = obj['stageId'];
   const removed = obj['removedArrowIds'];
   const moves = obj['moves'];
-  const clashes = obj['clashes'];
+  const errors = obj['errors'];
+  const failed = obj['failed'];
 
   if (typeof stageId !== 'number' || !Number.isInteger(stageId) || stageId < 1) {
     return null;
@@ -58,18 +60,23 @@ function sanitizeRunState(raw: unknown): SavedRunState | null {
     cleanRemoved.push(item);
   }
 
+  const rawErrors =
+    typeof errors === 'number' && Number.isInteger(errors) && errors >= 0
+      ? Math.min(MAX_ERRORS, errors)
+      : 0;
+  const cleanFailed = failed === true || rawErrors >= MAX_ERRORS;
+  const cleanErrors = cleanFailed ? MAX_ERRORS : rawErrors;
   const cleanMoves =
-    typeof moves === 'number' && Number.isInteger(moves) && moves >= cleanRemoved.length
+    typeof moves === 'number' && Number.isInteger(moves) && moves >= cleanRemoved.length + cleanErrors
       ? moves
-      : cleanRemoved.length;
-  const cleanClashes =
-    typeof clashes === 'number' && Number.isInteger(clashes) && clashes >= 0 ? clashes : 0;
+      : cleanRemoved.length + cleanErrors;
 
   return {
     stageId,
     removedArrowIds: cleanRemoved,
     moves: cleanMoves,
-    clashes: cleanClashes,
+    errors: cleanErrors,
+    failed: cleanFailed,
   };
 }
 

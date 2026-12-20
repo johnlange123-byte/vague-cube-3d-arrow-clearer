@@ -3,6 +3,7 @@ import {
   castArrowEscape,
   cellKey,
   computeHeadDir,
+  countInitialFreeArrows,
   countPeelWaves,
   isMultiFaceArrow,
   solvePeelOrder,
@@ -22,6 +23,7 @@ import {
 import {
   ALL_FACES,
   ALL_LOCAL_DIRS,
+  MAX_ERRORS,
   SAVE_SCHEMA_VERSION,
   SAVE_STORAGE_KEY,
   type SurfaceArrow,
@@ -269,16 +271,20 @@ describe('Straight escape ray rules & deadlock detection', () => {
   });
 });
 
-describe('16 handcrafted stages + 25 Endless stages verification', () => {
-  it('validates all 16 handcrafted stages: zero overlaps, valid arrows, multi-face wraps, high density, 100% solvable', () => {
+describe('16 handcrafted stages + 20 Endless stages strategic difficulty & verification', () => {
+  it('validates all 16 handcrafted stages: strategic density, low initial free ratio, deep peel waves, 100% solvable, fast generation', () => {
+    const t0 = performance.now();
     const metas = listHandcraftedStages();
     expect(metas).toHaveLength(HANDCRAFTED_STAGE_COUNT);
     expect(HANDCRAFTED_STAGE_COUNT).toBe(16);
 
+    const expectedGrids = [4, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9, 10];
+
     for (let id = 1; id <= HANDCRAFTED_STAGE_COUNT; id++) {
       const stage = getStageDefinition(id);
       expect(stage.isEndless).toBe(false);
-      expect(stage.arrows.length).toBeGreaterThanOrEqual(8);
+      expect(stage.gridSize).toBe(expectedGrids[id - 1]);
+      expect(stage.arrows.length).toBeGreaterThanOrEqual(16);
 
       const seenCells = new Set<string>();
       let multiFaceCount = 0;
@@ -297,23 +303,37 @@ describe('16 handcrafted stages + 25 Endless stages verification', () => {
 
       const totalCells = 6 * stage.gridSize * stage.gridSize;
       const fillRatio = seenCells.size / totalCells;
-      expect(fillRatio).toBeGreaterThanOrEqual(0.68);
+      expect(fillRatio).toBeGreaterThanOrEqual(0.84);
 
-      if (id >= 2) {
-        expect(multiFaceCount).toBeGreaterThanOrEqual(3);
-      }
+      const initialFree = countInitialFreeArrows(stage.gridSize, stage.arrows);
+      const freeRatio = initialFree / stage.arrows.length;
+      const waves = countPeelWaves(stage.gridSize, stage.arrows);
 
       expect(verifyBoardSolvable(stage.gridSize, stage.arrows)).toBe(true);
-      expect(countPeelWaves(stage.gridSize, stage.arrows)).toBeGreaterThanOrEqual(2);
+      expect(multiFaceCount).toBeGreaterThanOrEqual(6);
+      expect(initialFree).toBeGreaterThanOrEqual(1);
+
+      if (id >= 5) {
+        expect(waves).toBeGreaterThanOrEqual(4);
+        expect(freeRatio).toBeLessThanOrEqual(0.28);
+      } else {
+        expect(waves).toBeGreaterThanOrEqual(3);
+        expect(freeRatio).toBeLessThanOrEqual(0.38);
+      }
     }
+
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(3000);
   });
 
-  it('validates 25 Endless stages (#17..#41): deterministic, zero overlaps, multi-face wraps, 100% solvable', () => {
-    for (let id = HANDCRAFTED_STAGE_COUNT + 1; id <= HANDCRAFTED_STAGE_COUNT + 25; id++) {
+  it('validates 20 Endless stages (#17..#36): deterministic 6x6-9x9 dense strategic cubes, 100% solvable & fast', () => {
+    const t0 = performance.now();
+    for (let id = HANDCRAFTED_STAGE_COUNT + 1; id <= HANDCRAFTED_STAGE_COUNT + 20; id++) {
       const stage = getStageDefinition(id);
       expect(stage.isEndless).toBe(true);
-      expect(stage.gridSize).toBeGreaterThanOrEqual(5);
-      expect(stage.arrows.length).toBeGreaterThanOrEqual(15);
+      expect(stage.gridSize).toBeGreaterThanOrEqual(6);
+      expect(stage.gridSize).toBeLessThanOrEqual(9);
+      expect(stage.arrows.length).toBeGreaterThanOrEqual(35);
 
       const seenCells = new Set<string>();
       let multiFaceCount = 0;
@@ -327,19 +347,26 @@ describe('16 handcrafted stages + 25 Endless stages verification', () => {
         }
       }
 
-      expect(multiFaceCount).toBeGreaterThanOrEqual(5);
+      const totalCells = 6 * stage.gridSize * stage.gridSize;
+      expect(seenCells.size / totalCells).toBeGreaterThanOrEqual(0.84);
+      expect(multiFaceCount).toBeGreaterThanOrEqual(12);
       expect(verifyBoardSolvable(stage.gridSize, stage.arrows)).toBe(true);
+      expect(countPeelWaves(stage.gridSize, stage.arrows)).toBeGreaterThanOrEqual(4);
+      expect(countInitialFreeArrows(stage.gridSize, stage.arrows) / stage.arrows.length).toBeLessThanOrEqual(
+        0.28
+      );
     }
+    expect(performance.now() - t0).toBeLessThan(3000);
   });
 });
 
-describe('CubeAwayEngine gameplay, Undo, Hint, and vc3ac-save-v1 persistence', () => {
-  it('clears a full stage via Hint, supports Undo exact restoration, and tracks blocked clashes', () => {
-    const engine = new CubeAwayEngine(2);
+describe('CubeAwayEngine gameplay, 5-error limit, Undo, Hint, and vc3ac-save-v1 persistence', () => {
+  it('clears a full stage via Hint, supports Undo restoring board & decrementing moves without refunding errors', () => {
+    const engine = new CubeAwayEngine(1);
     const stage = engine.getStage();
     const initialCount = stage.arrows.length;
 
-    // Find a blocked arrow on Stage 2 (must exist since peelWaves >= 2)
+    // Find a blocked arrow on Stage 1
     const blockedArrow = stage.arrows.find(
       (a) => !castArrowEscape(stage.gridSize, stage.arrows, a.id).clear
     );
@@ -347,7 +374,12 @@ describe('CubeAwayEngine gameplay, Undo, Hint, and vc3ac-save-v1 persistence', (
 
     const clashOutcome = engine.tapArrow(blockedArrow!.id);
     expect(clashOutcome.kind).toBe('blocked');
+    if (clashOutcome.kind === 'blocked') {
+      expect(clashOutcome.errors).toBe(1);
+      expect(clashOutcome.failed).toBe(false);
+    }
     expect(engine.getSnapshot().moves).toBe(1);
+    expect(engine.getSnapshot().errors).toBe(1);
     expect(engine.getSnapshot().clashes).toBe(1);
     expect(engine.getSnapshot().remainingArrows).toBe(initialCount);
 
@@ -359,17 +391,20 @@ describe('CubeAwayEngine gameplay, Undo, Hint, and vc3ac-save-v1 persistence', (
     const clearOutcome = engine.tapArrow(hinted!.id);
     expect(clearOutcome.kind).toBe('cleared');
     expect(engine.getSnapshot().remainingArrows).toBe(initialCount - 1);
+    expect(engine.getSnapshot().moves).toBe(2);
     expect(engine.getSnapshot().canUndo).toBe(true);
 
-    // Undo restores the arrow cleanly back onto the board
+    // Undo restores the arrow and decrements moves, WITHOUT refunding spent errors!
     const undone = engine.undo();
     expect(undone?.id).toBe(hinted!.id);
     expect(engine.getSnapshot().remainingArrows).toBe(initialCount);
+    expect(engine.getSnapshot().moves).toBe(1);
+    expect(engine.getSnapshot().errors).toBe(1);
     expect(engine.getArrowById(hinted!.id)).toBeDefined();
 
     // Peel all arrows to victory using Hints
     let guard = 0;
-    while (!engine.isCleared() && guard < 100) {
+    while (!engine.isCleared() && guard < 200) {
       guard++;
       const h = engine.getHint();
       expect(h).not.toBeNull();
@@ -380,9 +415,64 @@ describe('CubeAwayEngine gameplay, Undo, Hint, and vc3ac-save-v1 persistence', (
     expect(engine.isCleared()).toBe(true);
     expect(engine.getSnapshot().cleared).toBe(true);
     expect(engine.getSnapshot().remainingArrows).toBe(0);
+    expect(engine.getSnapshot().failed).toBe(false);
   });
 
-  it('round-trips vc3ac-save-v1 state and safely resets legacy v1 voxel saves', () => {
+  it('enforces MAX_ERRORS = 5: 5th clash sets failed === true, locks taps/undo/hint, and reset() clears cleanly', () => {
+    expect(MAX_ERRORS).toBe(5);
+    const engine = new CubeAwayEngine(2);
+    const stage = engine.getStage();
+
+    // Clear one arrow first so undoStack is non-empty before failure
+    const firstClear = engine.getHint()!;
+    expect(engine.tapArrow(firstClear.id).kind).toBe('cleared');
+    expect(engine.getSnapshot().canUndo).toBe(true);
+
+    // Find a currently blocked arrow
+    const blocked = engine
+      .getActiveArrows()
+      .find((a) => !castArrowEscape(stage.gridSize, engine.getActiveArrows(), a.id).clear);
+    expect(blocked).toBeDefined();
+
+    // Trigger 4 clashes -> still alive
+    for (let e = 1; e <= 4; e++) {
+      const res = engine.tapArrow(blocked!.id);
+      expect(res.kind).toBe('blocked');
+      if (res.kind === 'blocked') {
+        expect(res.errors).toBe(e);
+        expect(res.failed).toBe(false);
+      }
+      expect(engine.isFailed()).toBe(false);
+      expect(engine.getSnapshot().failed).toBe(false);
+    }
+
+    // 5th clash -> failed === true!
+    const fifth = engine.tapArrow(blocked!.id);
+    expect(fifth.kind).toBe('blocked');
+    if (fifth.kind === 'blocked') {
+      expect(fifth.errors).toBe(5);
+      expect(fifth.failed).toBe(true);
+    }
+    expect(engine.isFailed()).toBe(true);
+    expect(engine.getSnapshot().failed).toBe(true);
+    expect(engine.getSnapshot().errors).toBe(5);
+    expect(engine.getSnapshot().canUndo).toBe(false);
+
+    // Further taps, undo, and hint are strictly locked until reset()
+    expect(engine.tapArrow(blocked!.id)).toEqual({ kind: 'locked' });
+    expect(engine.undo()).toBeNull();
+    expect(engine.getHint()).toBeNull();
+
+    // reset() restores full board, clears errors to 0 and failed to false
+    engine.reset();
+    const afterReset = engine.getSnapshot();
+    expect(afterReset.errors).toBe(0);
+    expect(afterReset.failed).toBe(false);
+    expect(afterReset.moves).toBe(0);
+    expect(afterReset.remainingArrows).toBe(stage.arrows.length);
+  });
+
+  it('round-trips vc3ac-save-v1 state (schema v3 with errors & failed) and safely resets legacy v1/v2 saves', () => {
     const store = new Map<string, string>();
     const memoryStorage: StorageLike = {
       getItem: (k) => store.get(k) ?? null,
@@ -391,35 +481,42 @@ describe('CubeAwayEngine gameplay, Undo, Hint, and vc3ac-save-v1 persistence', (
       },
     };
 
-    // Legacy v1 voxel save with removedCubeIds must safely reset instead of crashing
+    // Legacy v2 save must cleanly reset on schemaVersion 3 without crashing
     store.set(
       SAVE_STORAGE_KEY,
       JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 2,
         currentStageId: 4,
         completedStages: [1, 2, 3],
         bestMovesByStage: { 1: 12 },
         streak: 3,
         bestStreak: 3,
         hapticsEnabled: false,
-        activeRun: { stageId: 4, removedCubeIds: [1, 2], moves: 2, blockedTaps: 0 },
+        activeRun: { stageId: 4, removedArrowIds: [1, 2], moves: 2, clashes: 1 },
       })
     );
     const migrated = loadSaveData(memoryStorage);
     expect(migrated.schemaVersion).toBe(SAVE_SCHEMA_VERSION);
+    expect(SAVE_SCHEMA_VERSION).toBe(3);
     expect(migrated.currentStageId).toBe(1);
     expect(migrated.activeRun).toBeNull();
     expect(migrated.completedStages).toEqual([]);
 
-    // Active run round-trip on schemaVersion 2
+    // Active run round-trip on schemaVersion 3 preserving errors & failed
     const engine = new CubeAwayEngine(3);
     const h1 = engine.getHint()!;
     engine.tapArrow(h1.id);
-    const h2 = engine.getHint()!;
-    engine.tapArrow(h2.id);
+    const blocked = engine
+      .getActiveArrows()
+      .find((a) => !castArrowEscape(engine.getStage().gridSize, engine.getActiveArrows(), a.id).clear)!;
+    engine.tapArrow(blocked.id);
+    engine.tapArrow(blocked.id);
 
     const run = engine.exportRunState();
-    const updated = recordStageCompletion(migrated, 1, 14);
+    expect(run.errors).toBe(2);
+    expect(run.failed).toBe(false);
+
+    const updated = recordStageCompletion(migrated, 1, 22);
     const toSave = {
       ...updated,
       currentStageId: 3,
@@ -430,7 +527,7 @@ describe('CubeAwayEngine gameplay, Undo, Hint, and vc3ac-save-v1 persistence', (
     const reloaded = loadSaveData(memoryStorage);
     expect(reloaded.schemaVersion).toBe(SAVE_SCHEMA_VERSION);
     expect(reloaded.completedStages).toEqual([1]);
-    expect(reloaded.bestMovesByStage[1]).toBe(14);
+    expect(reloaded.bestMovesByStage[1]).toBe(22);
     expect(reloaded.activeRun).toEqual(run);
 
     // Restore into a fresh engine
@@ -438,6 +535,19 @@ describe('CubeAwayEngine gameplay, Undo, Hint, and vc3ac-save-v1 persistence', (
     expect(engine2.restoreRunState(reloaded.activeRun!)).toBe(true);
     expect(engine2.getSnapshot().remainingArrows).toBe(engine.getSnapshot().remainingArrows);
     expect(engine2.getSnapshot().moves).toBe(engine.getSnapshot().moves);
+    expect(engine2.getSnapshot().errors).toBe(2);
+    expect(engine2.getSnapshot().failed).toBe(false);
+
+    // Restore a failed run accurately
+    for (let i = 0; i < 3; i++) engine.tapArrow(blocked.id);
+    const failedRun = engine.exportRunState();
+    expect(failedRun.errors).toBe(5);
+    expect(failedRun.failed).toBe(true);
+
+    const engine3 = new CubeAwayEngine(3);
+    expect(engine3.restoreRunState(failedRun)).toBe(true);
+    expect(engine3.isFailed()).toBe(true);
+    expect(engine3.getSnapshot().errors).toBe(5);
 
     // Malformed JSON safely falls back to defaults
     expect(parseSaveData('{not-json').currentStageId).toBe(1);

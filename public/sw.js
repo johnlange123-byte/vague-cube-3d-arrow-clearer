@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vc3ac-v2';
+const CACHE_NAME = 'vc3ac-v3';
 const MAX_ASSET_CACHE_ENTRIES = 48;
 
 function scopedUrls() {

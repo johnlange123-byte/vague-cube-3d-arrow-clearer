@@ -59,6 +59,8 @@ export interface StageDefinition {
   readonly arrows: readonly SurfaceArrow[];
 }
 
+export const MAX_ERRORS = 5;
+
 export type TapOutcome =
   | {
       readonly kind: 'cleared';
@@ -73,6 +75,11 @@ export type TapOutcome =
       readonly blockerId: number;
       readonly hitCell: SurfaceCell;
       readonly freeSteps: number;
+      readonly errors: number;
+      readonly failed: boolean;
+    }
+  | {
+      readonly kind: 'locked';
     }
   | {
       readonly kind: 'missing';
@@ -86,7 +93,10 @@ export interface GameSnapshot {
   readonly totalArrows: number;
   readonly remainingArrows: number;
   readonly moves: number;
+  readonly errors: number;
+  readonly maxErrors: number;
   readonly clashes: number;
+  readonly failed: boolean;
   readonly canUndo: boolean;
   readonly undoCount: number;
   readonly hintArrowId: number | null;
@@ -97,14 +107,15 @@ export interface SavedRunState {
   readonly stageId: number;
   readonly removedArrowIds: readonly number[];
   readonly moves: number;
-  readonly clashes: number;
+  readonly errors: number;
+  readonly failed: boolean;
 }
 
 export const SAVE_STORAGE_KEY = 'vc3ac-save-v1';
-export const SAVE_SCHEMA_VERSION = 2;
+export const SAVE_SCHEMA_VERSION = 3;
 
 export interface SaveData {
-  readonly schemaVersion: 2;
+  readonly schemaVersion: 3;
   readonly currentStageId: number;
   readonly completedStages: readonly number[];
   readonly bestMovesByStage: Readonly<Record<number, number>>;

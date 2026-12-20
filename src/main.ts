@@ -3,7 +3,7 @@ import { CubeAwayEngine } from './game/engine';
 import { HapticsEngine } from './game/haptics';
 import { CubeAwayScene3D } from './game/scene3d';
 import { HANDCRAFTED_STAGE_COUNT, listHandcraftedStages } from './game/stages';
-import type { SaveData } from './game/types';
+import { MAX_ERRORS, type SaveData } from './game/types';
 import { createIcon } from './ui/icons';
 import { loadSaveData, persistSaveData, recordStageCompletion } from './ui/storage';
 
@@ -18,8 +18,8 @@ class CubeAwayApp {
   private stageTitleEl!: HTMLDivElement;
   private remainingEl!: HTMLSpanElement;
   private movesEl!: HTMLSpanElement;
-  private clashesSepEl!: HTMLSpanElement;
-  private clashesEl!: HTMLSpanElement;
+  private errorPipsEl!: HTMLDivElement;
+  private errorPipEls: HTMLSpanElement[] = [];
   private progressFillEl!: HTMLDivElement;
   private hapticsBtn!: HTMLButtonElement;
   private undoBtn!: HTMLButtonElement;
@@ -39,7 +39,13 @@ class CubeAwayApp {
   private winBestEl!: HTMLSpanElement;
   private winStreakEl!: HTMLSpanElement;
 
-  private winTimerId: number | null = null;
+  private failBackdrop!: HTMLDivElement;
+  private failSubEl!: HTMLParagraphElement;
+  private failRemainingEl!: HTMLSpanElement;
+  private failErrorsEl!: HTMLSpanElement;
+
+  private modalTimerId: number | null = null;
+  private pipShakeTimerId: number | null = null;
   private cueDismissed = false;
 
   constructor(root: HTMLElement) {
@@ -51,16 +57,16 @@ class CubeAwayApp {
     const initialStageId = urlStage ?? this.save.currentStageId;
     this.engine = new CubeAwayEngine(initialStageId);
 
-    // Restore an in-progress run if it matches the active stage cleanly (and no URL override)
+    // Restore an in-progress (or failed) run if it matches the active stage cleanly (and no URL override)
     if (
       urlStage === null &&
       this.save.activeRun &&
       this.save.activeRun.stageId === this.save.currentStageId &&
-      this.save.activeRun.removedArrowIds.length > 0
+      (this.save.activeRun.removedArrowIds.length > 0 || this.save.activeRun.errors > 0)
     ) {
       const ok = this.engine.restoreRunState(this.save.activeRun);
       if (ok && this.engine.isCleared()) {
-        this.engine.resetStage();
+        this.engine.reset();
       }
       if (ok) {
         this.cueDismissed = true;
@@ -77,6 +83,11 @@ class CubeAwayApp {
     const stage = this.engine.getStage();
     this.scene3d.loadBoard(stage.gridSize, this.engine.getActiveArrows(), true);
     this.syncHud();
+
+    if (this.engine.isFailed()) {
+      this.openFailModal();
+    }
+
     this.registerServiceWorker();
   }
 
@@ -111,28 +122,8 @@ class CubeAwayApp {
     const topRow = document.createElement('div');
     topRow.className = 'top-row';
 
-    const identity = document.createElement('div');
-    identity.className = 'stage-identity';
-
     this.stageTitleEl = document.createElement('div');
     this.stageTitleEl.className = 'stage-title';
-
-    const meta = document.createElement('div');
-    meta.className = 'stage-meta';
-
-    this.remainingEl = document.createElement('span');
-    const sep1 = document.createElement('span');
-    sep1.className = 'meta-sep';
-    sep1.textContent = '·';
-    this.movesEl = document.createElement('span');
-
-    this.clashesSepEl = document.createElement('span');
-    this.clashesSepEl.className = 'meta-sep';
-    this.clashesSepEl.textContent = '·';
-    this.clashesEl = document.createElement('span');
-
-    meta.append(this.remainingEl, sep1, this.movesEl, this.clashesSepEl, this.clashesEl);
-    identity.append(this.stageTitleEl, meta);
 
     const topActions = document.createElement('div');
     topActions.className = 'top-actions';
@@ -151,7 +142,35 @@ class CubeAwayApp {
     this.hapticsBtn.addEventListener('click', () => this.handleToggleHaptics());
 
     topActions.append(resetBtn, this.hapticsBtn);
-    topRow.append(identity, topActions);
+    topRow.append(this.stageTitleEl, topActions);
+
+    // Meta row: "N left · M moves" on left, crisp 5-pip tries indicator on right
+    const metaRow = document.createElement('div');
+    metaRow.className = 'hud-meta-row';
+
+    const meta = document.createElement('div');
+    meta.className = 'stage-meta';
+
+    this.remainingEl = document.createElement('span');
+    const sep1 = document.createElement('span');
+    sep1.className = 'meta-sep';
+    sep1.textContent = '·';
+    this.movesEl = document.createElement('span');
+    meta.append(this.remainingEl, sep1, this.movesEl);
+
+    this.errorPipsEl = document.createElement('div');
+    this.errorPipsEl.className = 'error-pips';
+    this.errorPipsEl.setAttribute('role', 'status');
+    this.errorPipEls = [];
+    for (let i = 0; i < MAX_ERRORS; i++) {
+      const pip = document.createElement('span');
+      pip.className = 'error-pip';
+      pip.setAttribute('aria-hidden', 'true');
+      this.errorPipsEl.appendChild(pip);
+      this.errorPipEls.push(pip);
+    }
+
+    metaRow.append(meta, this.errorPipsEl);
 
     const progressTrack = document.createElement('div');
     progressTrack.className = 'progress-track';
@@ -161,7 +180,7 @@ class CubeAwayApp {
     this.progressFillEl.style.transform = 'scaleX(0)';
     progressTrack.appendChild(this.progressFillEl);
 
-    topInner.append(topRow, progressTrack);
+    topInner.append(topRow, metaRow, progressTrack);
     topHud.appendChild(topInner);
     this.root.appendChild(topHud);
 
@@ -188,10 +207,10 @@ class CubeAwayApp {
     bottomHud.appendChild(bottomBar);
     this.root.appendChild(bottomHud);
 
-    // Stage Picker sheet
+    // Modals
     this.buildStagesModal();
-    // Stage Clear overlay
     this.buildWinModal();
+    this.buildFailModal();
 
     return viewport;
   }
@@ -261,7 +280,7 @@ class CubeAwayApp {
     endlessBtn.className = 'endless-card';
     endlessBtn.addEventListener('click', () => {
       const nextEndless = this.getNextEndlessStageId();
-      this.closeStagesModal();
+      this.closeStagesModal(true);
       this.selectStage(nextEndless);
     });
 
@@ -363,6 +382,84 @@ class CubeAwayApp {
     this.root.appendChild(this.winBackdrop);
   }
 
+  private buildFailModal(): void {
+    this.failBackdrop = document.createElement('div');
+    this.failBackdrop.className = 'modal-backdrop is-centered';
+    this.failBackdrop.setAttribute('role', 'dialog');
+    this.failBackdrop.setAttribute('aria-modal', 'true');
+    this.failBackdrop.setAttribute('aria-hidden', 'true');
+    this.failBackdrop.setAttribute('aria-label', 'Out of tries');
+
+    const panel = document.createElement('div');
+    panel.className = 'win-panel';
+
+    const header = document.createElement('div');
+    header.className = 'win-header';
+
+    const kicker = document.createElement('div');
+    kicker.className = 'fail-kicker';
+    kicker.textContent = 'Out of tries';
+
+    const title = document.createElement('h2');
+    title.className = 'win-title';
+    title.textContent = '5 Mistakes — Out of Tries';
+
+    this.failSubEl = document.createElement('p');
+    this.failSubEl.className = 'fail-sub';
+
+    header.append(kicker, title, this.failSubEl);
+
+    const stats = document.createElement('div');
+    stats.className = 'win-stats is-two-col';
+
+    const makeStat = (label: string): [HTMLDivElement, HTMLSpanElement] => {
+      const box = document.createElement('div');
+      box.className = 'stat-box';
+      const lbl = document.createElement('span');
+      lbl.className = 'stat-label';
+      lbl.textContent = label;
+      const val = document.createElement('span');
+      val.className = 'stat-value';
+      box.append(lbl, val);
+      return [box, val];
+    };
+
+    const [remBox, remVal] = makeStat('Arrows left');
+    const [errBox, errVal] = makeStat('Mistakes');
+    this.failRemainingEl = remVal;
+    this.failErrorsEl = errVal;
+    stats.append(remBox, errBox);
+
+    const actions = document.createElement('div');
+    actions.className = 'win-actions';
+
+    const stagesBtn = document.createElement('button');
+    stagesBtn.type = 'button';
+    stagesBtn.className = 'btn-secondary';
+    stagesBtn.textContent = 'Stages';
+    stagesBtn.addEventListener('click', () => {
+      this.closeFailModal();
+      this.openStagesModal();
+    });
+
+    const restartBtn = document.createElement('button');
+    restartBtn.type = 'button';
+    restartBtn.className = 'btn-primary';
+    restartBtn.append(createIcon('reset', 16));
+    const restartLabel = document.createElement('span');
+    restartLabel.textContent = 'Restart Stage';
+    restartBtn.appendChild(restartLabel);
+    restartBtn.addEventListener('click', () => {
+      this.closeFailModal();
+      this.handleReset();
+    });
+
+    actions.append(stagesBtn, restartBtn);
+    panel.append(header, stats, actions);
+    this.failBackdrop.appendChild(panel);
+    this.root.appendChild(this.failBackdrop);
+  }
+
   private getNextEndlessStageId(): number {
     const completedEndless = this.save.completedStages.filter(
       (id) => id > HANDCRAFTED_STAGE_COUNT
@@ -378,9 +475,36 @@ class CubeAwayApp {
     this.gestureCueEl.classList.add('is-hidden');
   }
 
+  private triggerPipBreakFeedback(errorCount: number): void {
+    const brokenIndex = MAX_ERRORS - errorCount;
+    if (this.pipShakeTimerId !== null) {
+      window.clearTimeout(this.pipShakeTimerId);
+      this.pipShakeTimerId = null;
+    }
+
+    this.errorPipsEl.classList.remove('is-shaking');
+    for (const pip of this.errorPipEls) {
+      pip.classList.remove('is-breaking');
+    }
+    // Force reflow so consecutive rapid clashes replay the shake cleanly
+    void this.errorPipsEl.offsetWidth;
+
+    this.errorPipsEl.classList.add('is-shaking');
+    const brokenPip = this.errorPipEls[brokenIndex];
+    if (brokenPip) {
+      brokenPip.classList.add('is-breaking');
+    }
+
+    this.pipShakeTimerId = window.setTimeout(() => {
+      this.pipShakeTimerId = null;
+      this.errorPipsEl.classList.remove('is-shaking');
+      if (brokenPip) brokenPip.classList.remove('is-breaking');
+    }, 360);
+  }
+
   private handleArrowTap(arrowId: number): void {
     const outcome = this.engine.tapArrow(arrowId);
-    if (outcome.kind === 'missing') return;
+    if (outcome.kind === 'missing' || outcome.kind === 'locked') return;
 
     this.dismissGestureCue();
 
@@ -389,10 +513,20 @@ class CubeAwayApp {
       this.scene3d.animateArrowBlocked(outcome.arrow.id, outcome.hitCell, outcome.freeSteps);
       this.saveActiveRun();
       this.syncHud();
+      this.triggerPipBreakFeedback(outcome.errors);
+
+      if (outcome.failed) {
+        this.scene3d.setHintArrow(null);
+        if (this.modalTimerId !== null) window.clearTimeout(this.modalTimerId);
+        this.modalTimerId = window.setTimeout(() => {
+          this.modalTimerId = null;
+          this.openFailModal();
+        }, 420);
+      }
       return;
     }
 
-    // Clearable arrow slithers off the cube
+    // Clearable arrow glides off the cube
     this.scene3d.animateArrowClear(outcome.arrow.id);
     this.scene3d.setHintArrow(this.engine.getSnapshot().hintArrowId);
 
@@ -404,9 +538,9 @@ class CubeAwayApp {
       persistSaveData(this.save);
       this.syncHud();
 
-      if (this.winTimerId !== null) window.clearTimeout(this.winTimerId);
-      this.winTimerId = window.setTimeout(() => {
-        this.winTimerId = null;
+      if (this.modalTimerId !== null) window.clearTimeout(this.modalTimerId);
+      this.modalTimerId = window.setTimeout(() => {
+        this.modalTimerId = null;
         this.openWinModal();
       }, 540);
     } else {
@@ -440,12 +574,14 @@ class CubeAwayApp {
   }
 
   private handleReset(): void {
-    if (this.winTimerId !== null) {
-      window.clearTimeout(this.winTimerId);
-      this.winTimerId = null;
+    if (this.modalTimerId !== null) {
+      window.clearTimeout(this.modalTimerId);
+      this.modalTimerId = null;
     }
+    this.closeFailModal();
+    this.closeWinModal();
     this.haptics.uiTap();
-    const stage = this.engine.resetStage();
+    const stage = this.engine.reset();
     this.scene3d.loadBoard(stage.gridSize, this.engine.getActiveArrows(), true);
     this.saveActiveRun();
     this.syncHud();
@@ -461,10 +597,12 @@ class CubeAwayApp {
   }
 
   private selectStage(stageId: number): void {
-    if (this.winTimerId !== null) {
-      window.clearTimeout(this.winTimerId);
-      this.winTimerId = null;
+    if (this.modalTimerId !== null) {
+      window.clearTimeout(this.modalTimerId);
+      this.modalTimerId = null;
     }
+    this.closeFailModal();
+    this.closeWinModal();
     this.haptics.uiTap();
     const stage = this.engine.loadStage(stageId);
     this.scene3d.loadBoard(stage.gridSize, this.engine.getActiveArrows(), true);
@@ -479,10 +617,11 @@ class CubeAwayApp {
 
   private saveActiveRun(): void {
     const run = this.engine.exportRunState();
+    const hasProgress = run.removedArrowIds.length > 0 || run.errors > 0;
     this.save = {
       ...this.save,
       currentStageId: run.stageId,
-      activeRun: run.removedArrowIds.length > 0 ? run : null,
+      activeRun: hasProgress ? run : null,
     };
     persistSaveData(this.save);
   }
@@ -499,28 +638,28 @@ class CubeAwayApp {
     this.movesEl.textContent = `${snap.moves} ${moveWord}`;
     this.movesEl.dataset['moves'] = String(snap.moves);
 
-    if (snap.clashes > 0) {
-      const clashWord = snap.clashes === 1 ? 'clash' : 'clashes';
-      this.clashesSepEl.textContent = '·';
-      this.clashesEl.textContent = `${snap.clashes} ${clashWord}`;
-      this.clashesSepEl.style.display = '';
-      this.clashesEl.style.display = '';
-    } else {
-      this.clashesSepEl.textContent = '';
-      this.clashesEl.textContent = '';
-      this.clashesSepEl.style.display = 'none';
-      this.clashesEl.style.display = 'none';
+    const remainingTries = Math.max(0, snap.maxErrors - snap.errors);
+    this.errorPipsEl.dataset['errors'] = String(snap.errors);
+    this.errorPipsEl.dataset['remainingTries'] = String(remainingTries);
+    this.errorPipsEl.setAttribute(
+      'aria-label',
+      `${remainingTries} of ${snap.maxErrors} tries remaining`
+    );
+    this.errorPipsEl.classList.toggle('is-danger', remainingTries <= 2);
+
+    for (let i = 0; i < this.errorPipEls.length; i++) {
+      const pip = this.errorPipEls[i]!;
+      pip.classList.toggle('is-lost', i >= remainingTries);
     }
 
     const clearedRatio =
       snap.totalArrows > 0 ? (snap.totalArrows - snap.remainingArrows) / snap.totalArrows : 0;
     this.progressFillEl.style.transform = `scaleX(${Math.max(0, Math.min(1, clearedRatio))})`;
 
-    this.undoBtn.disabled = !snap.canUndo || snap.cleared;
-    this.hintBtn.disabled = snap.cleared;
+    this.undoBtn.disabled = !snap.canUndo || snap.cleared || snap.failed;
+    this.hintBtn.disabled = snap.cleared || snap.failed;
     this.hintBtn.classList.toggle('is-highlighted', snap.hintArrowId !== null);
 
-    // Update haptics button icon cleanly
     const hapticsOn = this.haptics.isEnabled();
     this.hapticsBtn.replaceChildren(createIcon(hapticsOn ? 'hapticsOn' : 'hapticsOff', 18));
     this.hapticsBtn.setAttribute('aria-label', hapticsOn ? 'Disable haptics' : 'Enable haptics');
@@ -575,7 +714,7 @@ class CubeAwayApp {
 
       card.append(top, name, info);
       card.addEventListener('click', () => {
-        this.closeStagesModal();
+        this.closeStagesModal(true);
         this.selectStage(meta.id);
       });
       fragment.appendChild(card);
@@ -586,16 +725,20 @@ class CubeAwayApp {
     const nextEndless = this.getNextEndlessStageId();
     const endlessNumber = nextEndless - HANDCRAFTED_STAGE_COUNT;
     this.endlessBtnTitleEl.textContent = `Endless #${endlessNumber}`;
-    this.endlessBtnSubEl.textContent = 'Seeded multi-face arrow cubes with guaranteed solutions';
+    this.endlessBtnSubEl.textContent = 'Dense 6×6–9×9 seeded strategic cubes';
 
     this.stagesBackdrop.classList.add('is-open');
     this.stagesBackdrop.setAttribute('aria-hidden', 'false');
     this.scene3d.setPaused(true);
   }
 
-  private closeStagesModal(): void {
+  private closeStagesModal(switchingStage = false): void {
     this.stagesBackdrop.classList.remove('is-open');
     this.stagesBackdrop.setAttribute('aria-hidden', 'true');
+    if (!switchingStage && this.engine.isFailed()) {
+      this.openFailModal();
+      return;
+    }
     this.scene3d.setPaused(false);
   }
 
@@ -616,6 +759,23 @@ class CubeAwayApp {
   private closeWinModal(): void {
     this.winBackdrop.classList.remove('is-open');
     this.winBackdrop.setAttribute('aria-hidden', 'true');
+    this.scene3d.setPaused(false);
+  }
+
+  private openFailModal(): void {
+    const snap = this.engine.getSnapshot();
+    const label = snap.isEndless ? snap.stageName : `Stage ${snap.stageId} · ${snap.stageName}`;
+    this.failSubEl.textContent = `${label} — restart fresh to untangle it.`;
+    this.failRemainingEl.textContent = String(snap.remainingArrows);
+    this.failErrorsEl.textContent = `${snap.errors} / ${snap.maxErrors}`;
+    this.failBackdrop.classList.add('is-open');
+    this.failBackdrop.setAttribute('aria-hidden', 'false');
+    this.scene3d.setPaused(true);
+  }
+
+  private closeFailModal(): void {
+    this.failBackdrop.classList.remove('is-open');
+    this.failBackdrop.setAttribute('aria-hidden', 'true');
     this.scene3d.setPaused(false);
   }
 

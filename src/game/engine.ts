@@ -5,12 +5,13 @@ import {
   listClearableArrows,
 } from './board';
 import { getStageDefinition } from './stages';
-import type {
-  GameSnapshot,
-  SavedRunState,
-  StageDefinition,
-  SurfaceArrow,
-  TapOutcome,
+import {
+  MAX_ERRORS,
+  type GameSnapshot,
+  type SavedRunState,
+  type StageDefinition,
+  type SurfaceArrow,
+  type TapOutcome,
 } from './types';
 
 export class CubeAwayEngine {
@@ -19,7 +20,7 @@ export class CubeAwayEngine {
   private occupancy = new Map<string, number>();
   private undoStack: SurfaceArrow[] = [];
   private moves = 0;
-  private clashes = 0;
+  private errors = 0;
   private hintArrowId: number | null = null;
 
   constructor(initialStageId = 1) {
@@ -39,14 +40,18 @@ export class CubeAwayEngine {
     this.stage = getStageDefinition(stageId);
     this.undoStack = [];
     this.moves = 0;
-    this.clashes = 0;
+    this.errors = 0;
     this.hintArrowId = null;
     this.rebuildBoard(this.stage.arrows);
     return this.stage;
   }
 
-  resetStage(): StageDefinition {
+  reset(): StageDefinition {
     return this.loadStage(this.stage.id);
+  }
+
+  resetStage(): StageDefinition {
+    return this.reset();
   }
 
   getStage(): StageDefinition {
@@ -65,7 +70,15 @@ export class CubeAwayEngine {
     return this.activeArrows.size === 0;
   }
 
+  isFailed(): boolean {
+    return this.errors >= MAX_ERRORS;
+  }
+
   tapArrow(arrowId: number): TapOutcome {
+    if (this.isFailed() || this.isCleared()) {
+      return { kind: 'locked' };
+    }
+
     const arrow = this.activeArrows.get(arrowId);
     if (!arrow) {
       return { kind: 'missing' };
@@ -74,13 +87,19 @@ export class CubeAwayEngine {
     const ray = castArrowEscapeDirect(this.stage.gridSize, arrow, this.occupancy);
     if (!ray.clear) {
       this.moves += 1;
-      this.clashes += 1;
+      this.errors = Math.min(MAX_ERRORS, this.errors + 1);
+      const failed = this.isFailed();
+      if (failed) {
+        this.hintArrowId = null;
+      }
       return {
         kind: 'blocked',
         arrow,
         blockerId: ray.blockerId,
         hitCell: ray.hitCell,
         freeSteps: ray.freeSteps,
+        errors: this.errors,
+        failed,
       };
     }
 
@@ -106,6 +125,8 @@ export class CubeAwayEngine {
   }
 
   undo(): SurfaceArrow | null {
+    if (this.isFailed() || this.isCleared()) return null;
+
     const last = this.undoStack.pop();
     if (!last) return null;
 
@@ -113,11 +134,18 @@ export class CubeAwayEngine {
     for (const cell of last.cells) {
       this.occupancy.set(cellKey(cell), last.id);
     }
+    // Undo decrements move count cleanly while NEVER refunding spent errors
+    this.moves = Math.max(this.errors, this.moves - 1);
     this.hintArrowId = null;
     return last;
   }
 
   getHint(): SurfaceArrow | null {
+    if (this.isFailed() || this.isCleared()) {
+      this.hintArrowId = null;
+      return null;
+    }
+
     const clearable = listClearableArrows(this.stage.gridSize, this.getActiveArrows());
     if (clearable.length === 0) {
       this.hintArrowId = null;
@@ -140,7 +168,8 @@ export class CubeAwayEngine {
       stageId: this.stage.id,
       removedArrowIds: this.undoStack.map((a) => a.id),
       moves: this.moves,
-      clashes: this.clashes,
+      errors: this.errors,
+      failed: this.isFailed(),
     };
   }
 
@@ -148,18 +177,18 @@ export class CubeAwayEngine {
     if (saved.stageId !== this.stage.id) {
       this.loadStage(saved.stageId);
     } else {
-      this.resetStage();
+      this.reset();
     }
 
     for (const id of saved.removedArrowIds) {
       const arrow = this.activeArrows.get(id);
       if (!arrow) {
-        this.resetStage();
+        this.reset();
         return false;
       }
       const ray = castArrowEscapeDirect(this.stage.gridSize, arrow, this.occupancy);
       if (!ray.clear) {
-        this.resetStage();
+        this.reset();
         return false;
       }
       this.activeArrows.delete(arrow.id);
@@ -169,13 +198,16 @@ export class CubeAwayEngine {
       this.undoStack.push(arrow);
     }
 
-    this.moves = Math.max(saved.moves, saved.removedArrowIds.length);
-    this.clashes = Math.max(0, saved.clashes);
+    const clampedErrors = Math.min(MAX_ERRORS, Math.max(0, saved.failed ? MAX_ERRORS : saved.errors));
+    this.errors = clampedErrors;
+    this.moves = Math.max(saved.moves, saved.removedArrowIds.length + clampedErrors);
     this.hintArrowId = null;
     return true;
   }
 
   getSnapshot(): GameSnapshot {
+    const failed = this.isFailed();
+    const cleared = this.isCleared();
     return {
       stageId: this.stage.id,
       stageName: this.stage.name,
@@ -184,11 +216,14 @@ export class CubeAwayEngine {
       totalArrows: this.stage.arrows.length,
       remainingArrows: this.activeArrows.size,
       moves: this.moves,
-      clashes: this.clashes,
-      canUndo: this.undoStack.length > 0,
+      errors: this.errors,
+      maxErrors: MAX_ERRORS,
+      clashes: this.errors,
+      failed,
+      canUndo: this.undoStack.length > 0 && !failed && !cleared,
       undoCount: this.undoStack.length,
       hintArrowId: this.hintArrowId,
-      cleared: this.activeArrows.size === 0,
+      cleared,
     };
   }
 }

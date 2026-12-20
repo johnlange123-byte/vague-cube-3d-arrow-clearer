@@ -18,7 +18,7 @@ const DOUBLE_TAP_WINDOW_MS = 300;
 const DEFAULT_THETA = Math.PI * 0.23;
 const DEFAULT_PHI = 1.07;
 
-const RADIAL_SEGMENTS = 10;
+const FLAT_LIFT = 0.011;
 const ESCAPE_EXTENSION_UNITS = 3.9;
 
 interface PathSamplePoint {
@@ -37,18 +37,17 @@ interface ArrowVisual {
   readonly id: number;
   readonly arrow: SurfaceArrow;
   readonly group: THREE.Group;
-  readonly tubeMesh: THREE.Mesh;
-  readonly tubeGeom: THREE.BufferGeometry;
-  readonly tubeSegCount: number;
+  readonly ribbonMesh: THREE.Mesh;
+  readonly ribbonGeom: THREE.BufferGeometry;
+  readonly maxRibbonPoints: number;
   readonly tailCapMesh: THREE.Mesh;
   readonly headMesh: THREE.Mesh;
   readonly hitMeshes: THREE.Mesh[];
-  readonly material: THREE.MeshStandardMaterial;
+  readonly material: THREE.MeshBasicMaterial;
   readonly baseColor: THREE.Color;
-  readonly hintEmissive: THREE.Color;
+  readonly hintHighlightColor: THREE.Color;
   readonly path: SampledArrowPath;
-  readonly rx: number;
-  readonly ry: number;
+  readonly halfW: number;
   readonly headTrim: number;
   state: 'idle' | 'escaping' | 'clashing';
 }
@@ -66,16 +65,17 @@ interface ClashAnim {
   readonly duration: number;
 }
 
-interface ClashRingFX {
-  readonly mesh: THREE.Mesh;
+interface ClashMarkerFX {
+  readonly group: THREE.Group;
   readonly material: THREE.MeshBasicMaterial;
+  readonly geometries: readonly THREE.BufferGeometry[];
   elapsed: number;
   readonly duration: number;
 }
 
 interface ParticlePiece {
   readonly mesh: THREE.Mesh;
-  readonly material: THREE.MeshStandardMaterial;
+  readonly material: THREE.MeshBasicMaterial;
   readonly velocity: THREE.Vector3;
   readonly spin: THREE.Vector3;
   elapsed: number;
@@ -93,42 +93,41 @@ function v3(v: Vec3): THREE.Vector3 {
 
 function getCubeBevelRadius(gridSize: number): number {
   const cellStep = (2 * CUBE_HALF_SIZE) / gridSize;
-  return Math.min(0.075, cellStep * 0.28);
+  return Math.min(0.02, cellStep * 0.075);
 }
 
-function getRibbonMetrics(gridSize: number): {
+function getFlatRibbonMetrics(gridSize: number): {
   cellStep: number;
-  rx: number;
-  ry: number;
+  halfW: number;
   lift: number;
   headTrim: number;
 } {
   const cellStep = (2 * CUBE_HALF_SIZE) / gridSize;
-  const rx = Math.min(0.112, cellStep * 0.195);
-  const ry = Math.min(0.08, cellStep * 0.14);
-  // Slightly embedded bottom so the enamel ribbon sits flush on the porcelain cube with zero floating gap
-  const lift = ry * 0.84;
-  const headTrim = Math.min(0.088, cellStep * 0.14);
-  return { cellStep, rx, ry, lift, headTrim };
+  // Slightly wider relative stroke on dense 8x8-10x10 grids so arrows stay crisp on 390px screens
+  const widthRatio = Math.min(0.185, 0.14 + Math.max(0, gridSize - 4) * 0.0075);
+  const halfW = cellStep * widthRatio;
+  const lift = FLAT_LIFT;
+  const headTrim = cellStep * 0.105;
+  return { cellStep, halfW, lift, headTrim };
 }
 
 /**
- * Builds an exact arc-length parameterized polyline along an arrow's surface path:
- * - Smooth corner fillets at same-face 90-degree turns
- * - Exact concentric quarter-circle arcs around 90-degree rounded cube edges
- * - Straight off-edge escape extension along headDir for smooth slither exit
+ * Builds an exact arc-length parameterized surface path flush against the cube skin:
+ * - Clean quadratic Bezier fillets on same-face 90-degree turns
+ * - Tight tape-like fold arcs hugging the micro-beveled cube edges at cubeBevel + lift
+ * - Straight off-edge escape extension along headDir for flat slither exit
  */
 function buildSampledArrowPath(gridSize: number, arrow: SurfaceArrow): SampledArrowPath {
-  const { cellStep, lift } = getRibbonMetrics(gridSize);
+  const { cellStep, lift } = getFlatRibbonMetrics(gridSize);
   const cubeBevel = getCubeBevelRadius(gridSize);
-  const filletDist = cellStep * 0.34;
+  const filletDist = cellStep * 0.3;
 
   const rawPos: THREE.Vector3[] = [];
   const rawNorm: THREE.Vector3[] = [];
 
   const pushPoint = (p: THREE.Vector3, n: THREE.Vector3): void => {
     const prev = rawPos[rawPos.length - 1];
-    if (prev && prev.distanceToSquared(p) < 1e-8) return;
+    if (prev && prev.distanceToSquared(p) < 1e-9) return;
     rawPos.push(p.clone());
     rawNorm.push(n.clone().normalize());
   };
@@ -142,20 +141,22 @@ function buildSampledArrowPath(gridSize: number, arrow: SurfaceArrow): SampledAr
     const curCenter = centers[i]!;
     const curNormal = faceNormals[i]!;
 
-    // Check if cells[i-1] -> cells[i] -> cells[i+1] is a same-face 90-degree turn
+    // Smooth rounded corner fillet on ANY 90-degree turn on curCell.face
+    // (including turns immediately after or immediately before wrapping over a cube edge!)
     let addedFillet = false;
     if (i > 0 && i < cells.length - 1) {
       const prevCell = cells[i - 1]!;
       const nextCell = cells[i + 1]!;
-      if (prevCell.face === curCell.face && nextCell.face === curCell.face) {
-        const dirIn = curCenter.clone().sub(centers[i - 1]!).normalize();
-        const dirOut = centers[i + 1]!.clone().sub(curCenter).normalize();
+      const stepIn = findAdjacentStep(gridSize, prevCell, curCell);
+      const stepOut = findAdjacentStep(gridSize, curCell, nextCell);
+      if (stepIn && stepOut) {
+        const dirIn = v3(localDirToWorld3D(curCell.face, stepIn.arriveDir));
+        const dirOut = v3(localDirToWorld3D(curCell.face, stepOut.leaveDir));
         if (dirIn.dot(dirOut) < 0.5) {
-          // 90-degree bend on the same face: emit smooth quadratic Bezier fillet
           const p0 = curCenter.clone().addScaledVector(dirIn, -filletDist);
           const p1 = curCenter.clone();
           const p2 = curCenter.clone().addScaledVector(dirOut, filletDist);
-          const steps = 5;
+          const steps = 6;
           for (let s = 0; s <= steps; s++) {
             const t = s / steps;
             const omt = 1 - t;
@@ -174,7 +175,7 @@ function buildSampledArrowPath(gridSize: number, arrow: SurfaceArrow): SampledAr
       pushPoint(curCenter, curNormal);
     }
 
-    // If next cell wraps onto a different face, emit concentric quarter-circle arc over the cube bevel
+    // Crisp tape-like fold wrap hugging the cube edge when crossing onto an adjacent face
     if (i < cells.length - 1) {
       const nextCell = cells[i + 1]!;
       if (nextCell.face !== curCell.face) {
@@ -190,7 +191,7 @@ function buildSampledArrowPath(gridSize: number, arrow: SurfaceArrow): SampledAr
             .addScaledVector(nA, -cubeBevel)
             .addScaledVector(nB, -cubeBevel);
           const arcR = cubeBevel + lift;
-          const arcSteps = 5;
+          const arcSteps = 4;
           for (let s = 0; s <= arcSteps; s++) {
             const ang = (s / arcSteps) * (Math.PI * 0.5);
             const nInterp = new THREE.Vector3()
@@ -205,7 +206,6 @@ function buildSampledArrowPath(gridSize: number, arrow: SurfaceArrow): SampledAr
     }
   }
 
-  // Build cumulative arc lengths up to the arrow head center
   const samples: PathSamplePoint[] = [];
   let accum = 0;
   for (let i = 0; i < rawPos.length; i++) {
@@ -248,7 +248,6 @@ function samplePathAt(
   const samples = path.samples;
   const clamped = Math.max(0, Math.min(path.totalLength, dist));
 
-  // Binary search for segment containing clamped distance
   let lo = 0;
   let hi = samples.length - 1;
   while (lo + 1 < hi) {
@@ -276,133 +275,167 @@ function samplePathAt(
 }
 
 /**
- * Pre-allocates a ring-tube BufferGeometry whose vertices can be updated in-place
- * at zero allocation cost during smooth slither/clash animations.
+ * Pre-allocates a flat 2D ribbon strip BufferGeometry (2 vertices per path knot).
+ * Uses exact clipped polyline knots so tight cube edge wraps never clip into the cube.
  */
-function createRibbonTubeGeometry(segCount: number): THREE.BufferGeometry {
-  const ringVerts = RADIAL_SEGMENTS + 1;
-  const vertexCount = (segCount + 1) * ringVerts;
-  const positions = new Float32Array(vertexCount * 3);
-  const normals = new Float32Array(vertexCount * 3);
-
+function createFlatRibbonGeometry(maxPoints: number): THREE.BufferGeometry {
+  const positions = new Float32Array(maxPoints * 2 * 3);
   const indices: number[] = [];
-  for (let i = 0; i < segCount; i++) {
-    const rowA = i * ringVerts;
-    const rowB = (i + 1) * ringVerts;
-    for (let j = 0; j < RADIAL_SEGMENTS; j++) {
-      const a = rowA + j;
-      const b = rowB + j;
-      const c = rowB + j + 1;
-      const d = rowA + j + 1;
-      // Outward winding: (d - a) x (b - a) = N x T = +side
-      indices.push(a, d, b);
-      indices.push(d, c, b);
-    }
+
+  for (let i = 0; i < maxPoints - 1; i++) {
+    const a = i * 2;
+    const b = i * 2 + 1;
+    const c = (i + 1) * 2;
+    const d = (i + 1) * 2 + 1;
+    indices.push(a, c, b);
+    indices.push(b, c, d);
   }
 
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geom.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   geom.setIndex(indices);
+  geom.setDrawRange(0, 0);
   return geom;
 }
 
 const _tmpPos = new THREE.Vector3();
 const _tmpNorm = new THREE.Vector3();
 const _tmpTan = new THREE.Vector3();
+const _tmpTanPrev = new THREE.Vector3();
+const _tmpTanNext = new THREE.Vector3();
 const _tmpSide = new THREE.Vector3();
 const _tmpOrthoN = new THREE.Vector3();
 const _tmpMat = new THREE.Matrix4();
 
+// Reusable scratch buffers for zero-GC clipped polyline extraction
+const _clipPos: THREE.Vector3[] = [];
+const _clipNorm: THREE.Vector3[] = [];
+
+function ensureClipCapacity(needed: number): void {
+  while (_clipPos.length < needed) {
+    _clipPos.push(new THREE.Vector3());
+    _clipNorm.push(new THREE.Vector3());
+  }
+}
+
 function updateArrowVisualAlongPath(visual: ArrowVisual, travelOffset: number): void {
-  const { path, tubeGeom, tubeSegCount, rx, ry, headTrim } = visual;
-  const sStart = Math.max(0, Math.min(path.totalLength - 0.02, travelOffset));
-  const shaftLen = Math.max(0.02, path.restLength - headTrim);
+  const { path, ribbonGeom, maxRibbonPoints, halfW, headTrim } = visual;
+  const sStart = Math.max(0, Math.min(path.totalLength - 0.01, travelOffset));
+  const shaftLen = Math.max(0.015, path.restLength - headTrim);
   const sEnd = Math.min(path.totalLength, sStart + shaftLen);
 
-  const posAttr = tubeGeom.getAttribute('position') as THREE.BufferAttribute;
-  const normAttr = tubeGeom.getAttribute('normal') as THREE.BufferAttribute;
-  const posArr = posAttr.array as Float32Array;
-  const normArr = normAttr.array as Float32Array;
+  ensureClipCapacity(maxRibbonPoints);
+  let count = 0;
 
-  let vIdx = 0;
+  if (sEnd - sStart > 1e-4) {
+    // 1. Start point at sStart
+    samplePathAt(path, sStart, _clipPos[count]!, _clipNorm[count]!, _tmpTan);
+    count++;
 
-  for (let i = 0; i <= tubeSegCount; i++) {
-    const frac = i / tubeSegCount;
-    const d = sStart + frac * (sEnd - sStart);
-    samplePathAt(path, d, _tmpPos, _tmpNorm, _tmpTan);
-
-    // Construct twist-free frame directly from known cube surface normal
-    _tmpSide.crossVectors(_tmpNorm, _tmpTan);
-    if (_tmpSide.lengthSq() < 1e-8) {
-      _tmpSide.set(0, 1, 0);
-    } else {
-      _tmpSide.normalize();
+    // 2. Every interior exact path knot strictly inside (sStart, sEnd)
+    const samples = path.samples;
+    for (let i = 0; i < samples.length && count < maxRibbonPoints - 1; i++) {
+      const s = samples[i]!;
+      if (s.dist > sStart + 1e-5 && s.dist < sEnd - 1e-5) {
+        _clipPos[count]!.copy(s.pos);
+        _clipNorm[count]!.copy(s.normal);
+        count++;
+      }
     }
-    _tmpOrthoN.crossVectors(_tmpTan, _tmpSide).normalize();
 
-    for (let j = 0; j <= RADIAL_SEGMENTS; j++) {
-      const theta = (j / RADIAL_SEGMENTS) * Math.PI * 2;
-      const cs = Math.cos(theta);
-      const sn = Math.sin(theta);
-
-      const ox = _tmpSide.x * (cs * rx) + _tmpOrthoN.x * (sn * ry);
-      const oy = _tmpSide.y * (cs * rx) + _tmpOrthoN.y * (sn * ry);
-      const oz = _tmpSide.z * (cs * rx) + _tmpOrthoN.z * (sn * ry);
-
-      posArr[vIdx] = _tmpPos.x + ox;
-      posArr[vIdx + 1] = _tmpPos.y + oy;
-      posArr[vIdx + 2] = _tmpPos.z + oz;
-
-      // Exact ellipse outward normal
-      let nx = _tmpSide.x * (cs / rx) + _tmpOrthoN.x * (sn / ry);
-      let ny = _tmpSide.y * (cs / rx) + _tmpOrthoN.y * (sn / ry);
-      let nz = _tmpSide.z * (cs / rx) + _tmpOrthoN.z * (sn / ry);
-      const nLen = Math.hypot(nx, ny, nz) || 1;
-      nx /= nLen;
-      ny /= nLen;
-      nz /= nLen;
-
-      normArr[vIdx] = nx;
-      normArr[vIdx + 1] = ny;
-      normArr[vIdx + 2] = nz;
-      vIdx += 3;
-    }
+    // 3. End point at sEnd
+    samplePathAt(path, sEnd, _clipPos[count]!, _clipNorm[count]!, _tmpTan);
+    count++;
   }
 
-  posAttr.needsUpdate = true;
-  normAttr.needsUpdate = true;
-  tubeGeom.computeBoundingSphere();
+  const posAttr = ribbonGeom.getAttribute('position') as THREE.BufferAttribute;
+  const posArr = posAttr.array as Float32Array;
 
-  // Position & orient tail endcap sphere at sStart
+  if (count < 2) {
+    ribbonGeom.setDrawRange(0, 0);
+  } else {
+    let vIdx = 0;
+    for (let k = 0; k < count; k++) {
+      const p = _clipPos[k]!;
+      const n = _clipNorm[k]!;
+
+      if (k === 0) {
+        _tmpTan.subVectors(_clipPos[1]!, p);
+      } else if (k === count - 1) {
+        _tmpTan.subVectors(p, _clipPos[k - 1]!);
+      } else {
+        _tmpTanPrev.subVectors(p, _clipPos[k - 1]!);
+        _tmpTanNext.subVectors(_clipPos[k + 1]!, p);
+        if (_tmpTanPrev.lengthSq() > 1e-12) _tmpTanPrev.normalize();
+        if (_tmpTanNext.lengthSq() > 1e-12) _tmpTanNext.normalize();
+        _tmpTan.addVectors(_tmpTanPrev, _tmpTanNext);
+      }
+
+      if (_tmpTan.lengthSq() < 1e-12) {
+        _tmpTan.set(1, 0, 0);
+      } else {
+        _tmpTan.normalize();
+      }
+
+      _tmpSide.crossVectors(n, _tmpTan);
+      if (_tmpSide.lengthSq() < 1e-10) {
+        _tmpSide.set(0, 1, 0);
+      } else {
+        _tmpSide.normalize();
+      }
+
+      const sx = _tmpSide.x * halfW;
+      const sy = _tmpSide.y * halfW;
+      const sz = _tmpSide.z * halfW;
+
+      // Left edge vertex
+      posArr[vIdx++] = p.x - sx;
+      posArr[vIdx++] = p.y - sy;
+      posArr[vIdx++] = p.z - sz;
+      // Right edge vertex
+      posArr[vIdx++] = p.x + sx;
+      posArr[vIdx++] = p.y + sy;
+      posArr[vIdx++] = p.z + sz;
+    }
+
+    posAttr.needsUpdate = true;
+    ribbonGeom.setDrawRange(0, (count - 1) * 6);
+    ribbonGeom.computeBoundingSphere();
+  }
+
+  // Orient flat 2D rounded tail semicircle at sStart
   samplePathAt(path, sStart, _tmpPos, _tmpNorm, _tmpTan);
-  _tmpSide.crossVectors(_tmpNorm, _tmpTan).normalize();
+  _tmpSide.crossVectors(_tmpNorm, _tmpTan);
+  if (_tmpSide.lengthSq() < 1e-10) _tmpSide.set(0, 1, 0);
+  else _tmpSide.normalize();
   _tmpOrthoN.crossVectors(_tmpTan, _tmpSide).normalize();
   _tmpMat.makeBasis(_tmpTan, _tmpSide, _tmpOrthoN);
-  visual.tailCapMesh.position.copy(_tmpPos);
+  visual.tailCapMesh.position.copy(_tmpPos).addScaledVector(_tmpOrthoN, 0.0002);
   visual.tailCapMesh.quaternion.setFromRotationMatrix(_tmpMat);
-  visual.tailCapMesh.scale.set(rx, rx, ry);
+  visual.tailCapMesh.scale.set(halfW, halfW, 1);
 
-  // Position & orient chamfered dart arrowhead at head position
+  // Orient razor-sharp flat 2D chevron arrowhead flush on the head face
   const headDist = Math.min(path.totalLength, sStart + path.restLength);
   samplePathAt(path, headDist, _tmpPos, _tmpNorm, _tmpTan);
-  _tmpSide.crossVectors(_tmpNorm, _tmpTan).normalize();
+  _tmpSide.crossVectors(_tmpNorm, _tmpTan);
+  if (_tmpSide.lengthSq() < 1e-10) _tmpSide.set(0, 1, 0);
+  else _tmpSide.normalize();
   _tmpOrthoN.crossVectors(_tmpTan, _tmpSide).normalize();
   _tmpMat.makeBasis(_tmpTan, _tmpSide, _tmpOrthoN);
-  visual.headMesh.position.copy(_tmpPos);
+  visual.headMesh.position.copy(_tmpPos).addScaledVector(_tmpOrthoN, 0.0005);
   visual.headMesh.quaternion.setFromRotationMatrix(_tmpMat);
 }
 
 /**
- * Builds a sleek chamfered 3D dart arrowhead lying flat in local XY, extruded along +Z,
- * centered at z = 0, with its sharp apex pointing along +X.
+ * Builds a razor-sharp flat 2D triangular/chevron dart lying completely flush
+ * in local XY (z = 0) with its sharp apex pointing along +X.
  */
-function createArrowheadGeometry(gridSize: number): THREE.BufferGeometry {
-  const { cellStep, ry } = getRibbonMetrics(gridSize);
-  const tipX = Math.min(0.245, cellStep * 0.41);
-  const wingBackX = -Math.min(0.165, cellStep * 0.275);
-  const wingHalfY = Math.min(0.195, cellStep * 0.335);
-  const notchX = -Math.min(0.085, cellStep * 0.14);
+function createFlatArrowheadGeometry(gridSize: number): THREE.BufferGeometry {
+  const { cellStep, halfW } = getFlatRibbonMetrics(gridSize);
+  const tipX = cellStep * 0.43;
+  const wingBackX = -cellStep * 0.24;
+  const wingHalfY = Math.max(halfW * 2.15, cellStep * 0.34);
+  const notchX = -cellStep * 0.09;
 
   const shape = new THREE.Shape();
   shape.moveTo(tipX, 0);
@@ -411,21 +444,7 @@ function createArrowheadGeometry(gridSize: number): THREE.BufferGeometry {
   shape.lineTo(wingBackX, -wingHalfY);
   shape.closePath();
 
-  const depth = ry * 1.45;
-  const bevelThickness = ry * 0.24;
-  const bevelSize = cellStep * 0.028;
-
-  const geom = new THREE.ExtrudeGeometry(shape, {
-    depth,
-    bevelEnabled: true,
-    bevelThickness,
-    bevelSize,
-    bevelSegments: 2,
-    curveSegments: 2,
-  });
-  geom.translate(0, 0, -depth * 0.5);
-  geom.computeVertexNormals();
-  return geom;
+  return new THREE.ShapeGeometry(shape, 1);
 }
 
 export class CubeAwayScene3D {
@@ -439,12 +458,12 @@ export class CubeAwayScene3D {
   private readonly textureCache: CubeCoreTextureCache;
   private readonly raycaster = new THREE.Raycaster();
 
-  private readonly tailCapGeom: THREE.SphereGeometry;
-  private readonly particleGeom: THREE.BoxGeometry;
+  private readonly tailCapGeom: THREE.CircleGeometry;
+  private readonly particleGeom: THREE.PlaneGeometry;
   private readonly hitMaterial: THREE.MeshBasicMaterial;
   private readonly clashColor = new THREE.Color(CLASH_CRIMSON_HEX);
 
-  private currentGridSize = 3;
+  private currentGridSize = 4;
   private cubeCoreMesh: THREE.Mesh | null = null;
   private sharedArrowheadGeom: THREE.BufferGeometry | null = null;
   private sharedHitboxGeom: THREE.BoxGeometry | null = null;
@@ -452,7 +471,7 @@ export class CubeAwayScene3D {
   private arrowVisuals = new Map<number, ArrowVisual>();
   private escapeAnims: EscapeAnim[] = [];
   private clashAnims: ClashAnim[] = [];
-  private clashRings: ClashRingFX[] = [];
+  private clashMarkers: ClashMarkerFX[] = [];
   private particles: ParticlePiece[] = [];
 
   // Hint guide line & pulse
@@ -506,10 +525,8 @@ export class CubeAwayScene3D {
       powerPreference: 'high-performance',
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.04;
+    this.renderer.shadowMap.enabled = false;
+    this.renderer.toneMapping = THREE.NoToneMapping;
 
     const canvas = this.renderer.domElement;
     canvas.style.display = 'block';
@@ -518,30 +535,19 @@ export class CubeAwayScene3D {
     canvas.style.touchAction = 'none';
     this.container.appendChild(canvas);
 
-    // Warm sunlit studio lighting rig (high clarity, soft natural shadows, zero neon)
-    const hemi = new THREE.HemisphereLight('#FFFDF9', '#D5CCC0', 1.25);
+    // Clean luminous matte lighting so alabaster faces stay bright while keeping crisp 3-face tonal separation
+    const ambient = new THREE.AmbientLight('#FAF8F4', 0.42);
+    this.scene.add(ambient);
+
+    const hemi = new THREE.HemisphereLight('#FFFFFF', '#E6DFD3', 1.62);
     this.scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight('#FFFBF2', 1.25);
+    const keyLight = new THREE.DirectionalLight('#FFFDF8', 0.56);
     keyLight.position.set(5.5, 9.5, 7.5);
-    keyLight.castShadow = true;
-    keyLight.shadow.mapSize.set(1024, 1024);
-    keyLight.shadow.bias = -0.0006;
-    keyLight.shadow.camera.near = 2;
-    keyLight.shadow.camera.far = 24;
-    const sSpan = 2.8;
-    keyLight.shadow.camera.left = -sSpan;
-    keyLight.shadow.camera.right = sSpan;
-    keyLight.shadow.camera.top = sSpan;
-    keyLight.shadow.camera.bottom = -sSpan;
     this.scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight('#E2ECF8', 0.65);
-    rimLight.position.set(-7, -3.5, -6.5);
-    this.scene.add(rimLight);
-
-    const fillLight = new THREE.DirectionalLight('#FDF1E6', 0.5);
-    fillLight.position.set(-5, 4.5, 6);
+    const fillLight = new THREE.DirectionalLight('#EEF3FA', 0.28);
+    fillLight.position.set(-6.5, -3.5, -5.5);
     this.scene.add(fillLight);
 
     this.boardGroup = new THREE.Group();
@@ -552,8 +558,9 @@ export class CubeAwayScene3D {
     this.scene.add(this.hintGuideGroup);
 
     this.textureCache = new CubeCoreTextureCache(this.renderer.capabilities.getMaxAnisotropy());
-    this.tailCapGeom = new THREE.SphereGeometry(1, 10, 8);
-    this.particleGeom = new THREE.BoxGeometry(0.11, 0.11, 0.11);
+    // Backward semicircle (-X half-disk) for clean rounded flat tail cap with zero overlap
+    this.tailCapGeom = new THREE.CircleGeometry(1, 12, Math.PI * 0.5, Math.PI);
+    this.particleGeom = new THREE.PlaneGeometry(0.11, 0.11);
     this.hitMaterial = new THREE.MeshBasicMaterial({
       transparent: true,
       opacity: 0,
@@ -572,33 +579,28 @@ export class CubeAwayScene3D {
   }
 
   /**
-   * Loads a solid N x N cube core and all active winding multi-face arrows.
+   * Loads a crisp matte N x N cube core and all active flat 2D surface arrows.
    */
   loadBoard(gridSize: number, activeArrows: readonly SurfaceArrow[], resetCamera = true): void {
     this.clearVisuals();
     this.currentGridSize = gridSize;
 
-    // Rebuild shared grid-scaled geometries
     this.sharedArrowheadGeom?.dispose();
-    this.sharedArrowheadGeom = createArrowheadGeometry(gridSize);
+    this.sharedArrowheadGeom = createFlatArrowheadGeometry(gridSize);
 
-    const { cellStep } = getRibbonMetrics(gridSize);
+    const { cellStep } = getFlatRibbonMetrics(gridSize);
     this.sharedHitboxGeom?.dispose();
-    this.sharedHitboxGeom = new THREE.BoxGeometry(cellStep * 0.96, cellStep * 0.96, cellStep * 0.36);
+    this.sharedHitboxGeom = new THREE.BoxGeometry(cellStep * 0.96, cellStep * 0.96, 0.06);
 
-    // Solid rounded porcelain cube core with crisp recessed grid texture on all 6 faces
+    // Crisp matte alabaster cube core with micro-beveled edges and 1024px grid skin
     const cubeBevel = getCubeBevelRadius(gridSize);
     const coreSize = CUBE_HALF_SIZE * 2;
-    const coreGeom = new RoundedBoxGeometry(coreSize, coreSize, coreSize, 4, cubeBevel);
+    const coreGeom = new RoundedBoxGeometry(coreSize, coreSize, coreSize, 2, cubeBevel);
     const gridTex = this.textureCache.getFaceGridTexture(gridSize);
-    const coreMat = new THREE.MeshStandardMaterial({
+    const coreMat = new THREE.MeshLambertMaterial({
       map: gridTex,
-      roughness: 0.72,
-      metalness: 0.02,
     });
     const coreMesh = new THREE.Mesh(coreGeom, coreMat);
-    coreMesh.receiveShadow = true;
-    coreMesh.castShadow = true;
     coreMesh.userData['isCubeCore'] = true;
     this.cubeCoreMesh = coreMesh;
     this.boardGroup.add(coreMesh);
@@ -611,17 +613,15 @@ export class CubeAwayScene3D {
   }
 
   private computeCameraFraming(resetAngles: boolean): void {
-    // Cube bounding sphere radius = sqrt(3) * CUBE_HALF_SIZE + ribbon protrusion (~2.02)
-    const boundingR = Math.sqrt(3) * CUBE_HALF_SIZE + 0.16;
+    const boundingR = Math.sqrt(3) * CUBE_HALF_SIZE + 0.08;
     const aspect = this.camera.aspect || 0.46;
     const vFovRad = THREE.MathUtils.degToRad(this.camera.fov);
     const hFovRad = 2 * Math.atan(Math.tan(vFovRad / 2) * aspect);
     const limitingFov = Math.min(vFovRad, hFovRad);
 
-    // Generous portrait & landscape framing leaving room for top/bottom chrome and off-edge slithers
-    const fitDistance = (boundingR / Math.sin(limitingFov / 2)) * 1.18;
-    this.defaultRadius = Math.max(4.8, fitDistance);
-    this.minRadius = Math.max(3.4, this.defaultRadius * 0.58);
+    const fitDistance = (boundingR / Math.sin(limitingFov / 2)) * 1.15;
+    this.defaultRadius = Math.max(4.7, fitDistance);
+    this.minRadius = Math.max(3.1, this.defaultRadius * 0.52);
     this.maxRadius = this.defaultRadius * 1.75;
 
     if (resetAngles) {
@@ -640,41 +640,35 @@ export class CubeAwayScene3D {
   private addArrowVisual(arrow: SurfaceArrow): void {
     const swatch = getEnamelSwatch(arrow.colorIndex);
     const baseColor = new THREE.Color(swatch.bodyHex);
-    const hintEmissive = new THREE.Color(swatch.emissiveHintHex);
+    const hintHighlightColor = new THREE.Color(swatch.emissiveHintHex);
 
-    const material = new THREE.MeshStandardMaterial({
+    const material = new THREE.MeshBasicMaterial({
       color: baseColor.clone(),
-      roughness: 0.34,
-      metalness: 0.04,
-      emissive: new THREE.Color('#000000'),
-      emissiveIntensity: 0,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+      toneMapped: false,
     });
 
     const path = buildSampledArrowPath(this.currentGridSize, arrow);
-    const { rx, ry, headTrim, lift } = getRibbonMetrics(this.currentGridSize);
-    const tubeSegCount = Math.max(14, Math.min(72, arrow.cells.length * 6));
-    const tubeGeom = createRibbonTubeGeometry(tubeSegCount);
+    const { halfW, headTrim, lift } = getFlatRibbonMetrics(this.currentGridSize);
+    const maxRibbonPoints = path.samples.length + 2;
+    const ribbonGeom = createFlatRibbonGeometry(maxRibbonPoints);
 
-    const tubeMesh = new THREE.Mesh(tubeGeom, material);
-    tubeMesh.castShadow = true;
-    tubeMesh.receiveShadow = true;
-
+    const ribbonMesh = new THREE.Mesh(ribbonGeom, material);
     const tailCapMesh = new THREE.Mesh(this.tailCapGeom, material);
-    tailCapMesh.castShadow = true;
-
     const headMesh = new THREE.Mesh(this.sharedArrowheadGeom!, material);
-    headMesh.castShadow = true;
-    headMesh.receiveShadow = true;
 
     const group = new THREE.Group();
-    group.add(tubeMesh, tailCapMesh, headMesh);
+    group.add(ribbonMesh, tailCapMesh, headMesh);
 
-    // Generous invisible per-cell tap hitboxes over every segment of the arrow
+    // Generous invisible per-cell tap hitboxes lying just above the cube face (occluded by cubeCoreMesh)
     const hitMeshes: THREE.Mesh[] = [];
     for (const cell of arrow.cells) {
       const basis = FACE_BASES[cell.face]!;
       const hitMesh = new THREE.Mesh(this.sharedHitboxGeom!, this.hitMaterial);
-      const pos = v3(cellToWorld3D(this.currentGridSize, cell, lift * 1.1, CUBE_HALF_SIZE));
+      const pos = v3(cellToWorld3D(this.currentGridSize, cell, lift + 0.03, CUBE_HALF_SIZE));
       hitMesh.position.copy(pos);
       const m = new THREE.Matrix4().makeBasis(v3(basis.right), v3(basis.up), v3(basis.normal));
       hitMesh.quaternion.setFromRotationMatrix(m);
@@ -687,18 +681,17 @@ export class CubeAwayScene3D {
       id: arrow.id,
       arrow,
       group,
-      tubeMesh,
-      tubeGeom,
-      tubeSegCount,
+      ribbonMesh,
+      ribbonGeom,
+      maxRibbonPoints,
       tailCapMesh,
       headMesh,
       hitMeshes,
       material,
       baseColor,
-      hintEmissive,
+      hintHighlightColor,
       path,
-      rx,
-      ry,
+      halfW,
       headTrim,
       state: 'idle',
     };
@@ -712,7 +705,6 @@ export class CubeAwayScene3D {
    * Restores an arrow via Undo immediately back onto the cube.
    */
   restoreArrow(arrow: SurfaceArrow): void {
-    // Remove any active escape animation for this arrow if still flying
     for (let i = this.escapeAnims.length - 1; i >= 0; i--) {
       if (this.escapeAnims[i]!.visual.id === arrow.id) {
         const anim = this.escapeAnims[i]!;
@@ -726,7 +718,7 @@ export class CubeAwayScene3D {
   }
 
   /**
-   * Slithers the entire bent arrow forward along its own winding track and straight off the cube edge.
+   * Glides the flat 2D ribbon forward along its track and shoots smoothly off the cube edge.
    */
   animateArrowClear(arrowId: number): void {
     const visual = this.arrowVisuals.get(arrowId);
@@ -737,22 +729,18 @@ export class CubeAwayScene3D {
       this.setHintArrow(null);
     }
 
-    // Cancel any active clash animation on this arrow
     this.clashAnims = this.clashAnims.filter((a) => a.visual.id !== arrowId);
 
     visual.state = 'escaping';
     visual.material.color.copy(visual.baseColor);
-    visual.material.emissive.setHex(0x000000);
-    visual.material.emissiveIntensity = 0;
     visual.material.transparent = true;
     visual.material.opacity = 1;
 
-    // Disable hitboxes immediately while slithering away
     for (const hm of visual.hitMeshes) {
       hm.visible = false;
     }
 
-    const duration = Math.min(0.46, Math.max(0.32, 0.28 + visual.path.restLength * 0.045));
+    const duration = Math.min(0.44, Math.max(0.3, 0.26 + visual.path.restLength * 0.042));
     this.escapeAnims.push({
       visual,
       elapsed: 0,
@@ -761,19 +749,18 @@ export class CubeAwayScene3D {
   }
 
   /**
-   * Lunges a blocked arrow slightly toward its obstacle, flashes crimson, pops a crimson ring
-   * at the exact blocking cell, and recoils springily back to rest.
+   * Lunges a blocked arrow slightly toward its obstacle, flashes crimson, pops a crisp
+   * flat 2D crimson ring + X on the exact blocking cell, and recoils back to rest.
    */
   animateArrowBlocked(arrowId: number, hitCell: SurfaceCell, freeSteps: number): void {
     const visual = this.arrowVisuals.get(arrowId);
     if (!visual) return;
 
-    // Replace any existing clash on this arrow
     this.clashAnims = this.clashAnims.filter((a) => a.visual.id !== arrowId);
     visual.state = 'clashing';
 
-    const { cellStep } = getRibbonMetrics(this.currentGridSize);
-    const lungeDist = Math.min(cellStep * 0.34, Math.max(cellStep * 0.18, (freeSteps + 0.24) * cellStep));
+    const { cellStep } = getFlatRibbonMetrics(this.currentGridSize);
+    const lungeDist = Math.min(cellStep * 0.34, Math.max(cellStep * 0.16, (freeSteps + 0.22) * cellStep));
 
     this.clashAnims.push({
       visual,
@@ -782,46 +769,60 @@ export class CubeAwayScene3D {
       duration: 0.32,
     });
 
-    this.spawnClashRing(hitCell);
+    this.spawnClashMarker(hitCell);
   }
 
-  private spawnClashRing(hitCell: SurfaceCell): void {
-    const { cellStep, ry, lift } = getRibbonMetrics(this.currentGridSize);
+  private spawnClashMarker(hitCell: SurfaceCell): void {
+    const { cellStep, lift } = getFlatRibbonMetrics(this.currentGridSize);
     const basis = FACE_BASES[hitCell.face]!;
-    const ringGeom = new THREE.RingGeometry(cellStep * 0.28, cellStep * 0.44, 24);
-    const ringMat = new THREE.MeshBasicMaterial({
+
+    const markerMat = new THREE.MeshBasicMaterial({
       color: CLASH_CRIMSON_HEX,
       transparent: true,
-      opacity: 0.95,
+      opacity: 0.96,
       side: THREE.DoubleSide,
-      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+      toneMapped: false,
     });
-    const ringMesh = new THREE.Mesh(ringGeom, ringMat);
-    const pos = v3(cellToWorld3D(this.currentGridSize, hitCell, lift + ry * 1.15, CUBE_HALF_SIZE));
-    ringMesh.position.copy(pos);
-    const m = new THREE.Matrix4().makeBasis(v3(basis.right), v3(basis.up), v3(basis.normal));
-    ringMesh.quaternion.setFromRotationMatrix(m);
-    this.fxGroup.add(ringMesh);
 
-    this.clashRings.push({
-      mesh: ringMesh,
-      material: ringMat,
+    const ringGeom = new THREE.RingGeometry(cellStep * 0.3, cellStep * 0.43, 28);
+    const barGeom = new THREE.PlaneGeometry(cellStep * 0.44, cellStep * 0.09);
+
+    const ringMesh = new THREE.Mesh(ringGeom, markerMat);
+    const xBarA = new THREE.Mesh(barGeom, markerMat);
+    xBarA.rotation.z = Math.PI * 0.25;
+    const xBarB = new THREE.Mesh(barGeom, markerMat);
+    xBarB.rotation.z = -Math.PI * 0.25;
+
+    const group = new THREE.Group();
+    group.add(ringMesh, xBarA, xBarB);
+
+    const pos = v3(cellToWorld3D(this.currentGridSize, hitCell, lift + 0.005, CUBE_HALF_SIZE));
+    group.position.copy(pos);
+    const m = new THREE.Matrix4().makeBasis(v3(basis.right), v3(basis.up), v3(basis.normal));
+    group.quaternion.setFromRotationMatrix(m);
+    this.fxGroup.add(group);
+
+    this.clashMarkers.push({
+      group,
+      material: markerMat,
+      geometries: [ringGeom, barGeom],
       elapsed: 0,
-      duration: 0.42,
+      duration: 0.48,
     });
   }
 
   /**
-   * Highlights a clearable arrow and renders a crisp dashed escape guide line straight
-   * from its arrowhead off the cube edge. Gently rotates the camera toward its face if facing away.
+   * Highlights a clearable arrow and renders a crisp flat 2D dashed escape guide ray
+   * straight from its arrowhead off the cube edge. Gently rotates the camera toward its face.
    */
   setHintArrow(arrowId: number | null): void {
-    // Reset previous hinted arrow emissive
     if (this.hintArrowId !== null) {
       const prev = this.arrowVisuals.get(this.hintArrowId);
       if (prev && prev.state === 'idle') {
-        prev.material.emissive.setHex(0x000000);
-        prev.material.emissiveIntensity = 0;
+        prev.material.color.copy(prev.baseColor);
       }
     }
 
@@ -834,12 +835,10 @@ export class CubeAwayScene3D {
 
     this.buildHintGuide(visual.arrow);
 
-    // If the hinted arrow's head face is pointing away from camera, smoothly orbit to reveal it
     const headCell = visual.arrow.cells[visual.arrow.cells.length - 1]!;
     const headNorm = v3(FACE_BASES[headCell.face]!.normal);
     const camDir = this.camera.position.clone().normalize();
     if (headNorm.dot(camDir) < 0.2) {
-      // Choose an inviting 3/4 angle looking at headNorm
       const desiredDir = headNorm
         .clone()
         .add(new THREE.Vector3(0.32, 0.36, 0.28))
@@ -867,69 +866,80 @@ export class CubeAwayScene3D {
 
   private buildHintGuide(arrow: SurfaceArrow): void {
     const headCell = arrow.cells[arrow.cells.length - 1]!;
-    const { cellStep, ry, lift } = getRibbonMetrics(this.currentGridSize);
+    const { cellStep, lift } = getFlatRibbonMetrics(this.currentGridSize);
     const basis = FACE_BASES[headCell.face]!;
     const headNorm = v3(basis.normal);
     const dir3D = v3(localDirToWorld3D(headCell.face, arrow.headDir));
     const side3D = new THREE.Vector3().crossVectors(headNorm, dir3D).normalize();
 
     const start = v3(
-      cellToWorld3D(this.currentGridSize, headCell, lift + ry * 0.9, CUBE_HALF_SIZE)
-    ).addScaledVector(dir3D, cellStep * 0.48);
+      cellToWorld3D(this.currentGridSize, headCell, lift + 0.005, CUBE_HALF_SIZE)
+    ).addScaledVector(dir3D, cellStep * 0.46);
 
-    // Compute distance from head center to face edge + generous off-edge tail
     let cellsToEdge = 0;
     if (arrow.headDir === 0) cellsToEdge = this.currentGridSize - 1 - headCell.u;
     else if (arrow.headDir === 1) cellsToEdge = headCell.u;
     else if (arrow.headDir === 2) cellsToEdge = this.currentGridSize - 1 - headCell.v;
     else cellsToEdge = headCell.v;
 
-    const guideLength = (cellsToEdge + 0.5) * cellStep + 0.34;
-    const dashLen = Math.min(0.12, Math.max(0.075, cellStep * 0.22));
-    const gapLen = Math.min(0.085, Math.max(0.055, cellStep * 0.15));
+    const guideLength = (cellsToEdge + 0.5) * cellStep + 0.32;
+    const dashLen = Math.min(0.11, Math.max(0.055, cellStep * 0.24));
+    const gapLen = Math.min(0.075, Math.max(0.038, cellStep * 0.16));
     const stride = dashLen + gapLen;
-    const dashThick = Math.min(0.036, Math.max(0.022, cellStep * 0.068));
+    const dashWidth = Math.min(0.038, Math.max(0.022, cellStep * 0.095));
 
     const dashMat = new THREE.MeshBasicMaterial({
       color: '#B84A2D',
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.94,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+      toneMapped: false,
     });
 
     const basisMat = new THREE.Matrix4().makeBasis(dir3D, side3D, headNorm);
     const dashQuat = new THREE.Quaternion().setFromRotationMatrix(basisMat);
 
-    for (let d = 0; d < guideLength - dashLen * 0.5; d += stride) {
+    for (let d = 0; d < guideLength - dashLen * 0.45; d += stride) {
       const segLen = Math.min(dashLen, guideLength - d);
-      const geom = new THREE.BoxGeometry(segLen, dashThick, dashThick * 0.65);
+      const geom = new THREE.PlaneGeometry(segLen, dashWidth);
       const mesh = new THREE.Mesh(geom, dashMat.clone());
       mesh.position.copy(start).addScaledVector(dir3D, d + segLen * 0.5);
       mesh.quaternion.copy(dashQuat);
       this.hintGuideGroup.add(mesh);
     }
 
-    // Crisp chevron pointer at the tip of the hint ray
-    const tipPos = start.clone().addScaledVector(dir3D, guideLength + dashThick * 1.4);
-    const coneGeom = new THREE.ConeGeometry(dashThick * 1.9, dashThick * 3.8, 4);
-    coneGeom.rotateZ(-Math.PI / 2);
-    const tipMesh = new THREE.Mesh(coneGeom, dashMat);
-    tipMesh.position.copy(tipPos);
+    // Crisp flat 2D chevron pointer at the tip of the hint ray
+    const tipShape = new THREE.Shape();
+    const tipL = dashWidth * 2.5;
+    const tipW = dashWidth * 1.8;
+    tipShape.moveTo(tipL, 0);
+    tipShape.lineTo(-tipL * 0.45, tipW);
+    tipShape.lineTo(-tipL * 0.1, 0);
+    tipShape.lineTo(-tipL * 0.45, -tipW);
+    tipShape.closePath();
+
+    const tipGeom = new THREE.ShapeGeometry(tipShape, 1);
+    const tipMesh = new THREE.Mesh(tipGeom, dashMat);
+    tipMesh.position.copy(start).addScaledVector(dir3D, guideLength + dashWidth * 0.6);
     tipMesh.quaternion.copy(dashQuat);
     this.hintGuideGroup.add(tipMesh);
   }
 
   /**
-   * Subtle celebratory confetti burst in our enamel palette on stage completion.
+   * Flat graphic confetti flutter burst in our ink palette on stage completion.
    */
   spawnStageClearBurst(): void {
     const colors = ['#2E5FA1', '#C95238', '#1E7C6D', '#D89624', '#7E427A'];
     for (let i = 0; i < 24; i++) {
-      const mat = new THREE.MeshStandardMaterial({
+      const mat = new THREE.MeshBasicMaterial({
         color: colors[i % colors.length]!,
-        roughness: 0.35,
-        metalness: 0.04,
+        side: THREE.DoubleSide,
         transparent: true,
         opacity: 1,
+        toneMapped: false,
       });
       const mesh = new THREE.Mesh(this.particleGeom, mat);
       const theta = (i / 24) * Math.PI * 2 + Math.random() * 0.25;
@@ -950,9 +960,9 @@ export class CubeAwayScene3D {
           Math.sin(theta) * Math.cos(elev) * speed
         ),
         spin: new THREE.Vector3(
-          (Math.random() - 0.5) * 7,
-          (Math.random() - 0.5) * 7,
-          (Math.random() - 0.5) * 7
+          (Math.random() - 0.5) * 8,
+          (Math.random() - 0.5) * 8,
+          (Math.random() - 0.5) * 8
         ),
         elapsed: 0,
         life: 0.85 + Math.random() * 0.3,
@@ -972,7 +982,7 @@ export class CubeAwayScene3D {
 
   private disposeArrowVisual(visual: ArrowVisual): void {
     this.boardGroup.remove(visual.group);
-    visual.tubeGeom.dispose();
+    visual.ribbonGeom.dispose();
     visual.material.dispose();
   }
 
@@ -988,12 +998,12 @@ export class CubeAwayScene3D {
     this.escapeAnims = [];
     this.clashAnims = [];
 
-    for (const r of this.clashRings) {
-      this.fxGroup.remove(r.mesh);
-      r.mesh.geometry.dispose();
-      r.material.dispose();
+    for (const marker of this.clashMarkers) {
+      this.fxGroup.remove(marker.group);
+      for (const g of marker.geometries) g.dispose();
+      marker.material.dispose();
     }
-    this.clashRings = [];
+    this.clashMarkers = [];
 
     if (this.cubeCoreMesh) {
       this.boardGroup.remove(this.cubeCoreMesh);
@@ -1138,7 +1148,7 @@ export class CubeAwayScene3D {
     const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
 
-    // Include solid cube core as an occluder so tapping an empty front cell never hits a back-face arrow!
+    // Include solid cube core as an occluder so tapping an empty front cell never hits a back-face arrow
     const targets: THREE.Object3D[] = [];
     if (this.cubeCoreMesh) targets.push(this.cubeCoreMesh);
     for (const visual of this.arrowVisuals.values()) {
@@ -1151,7 +1161,6 @@ export class CubeAwayScene3D {
     if (hits.length > 0) {
       const first = hits[0]!;
       if (first.object.userData['isCubeCore']) {
-        // Tapped empty spot on the front of the cube — do not pierce through to the back face
         return;
       }
       const arrowId = first.object.userData['arrowId'];
@@ -1161,7 +1170,6 @@ export class CubeAwayScene3D {
       }
     }
 
-    // Double-tap empty background to recenter camera
     const now = performance.now();
     if (now - this.lastEmptyTapMs <= DOUBLE_TAP_WINDOW_MS) {
       this.lastEmptyTapMs = 0;
@@ -1180,24 +1188,21 @@ export class CubeAwayScene3D {
       this.lastFrameMs = nowMs;
       this.clockTime += dt;
 
-      // Smooth damped camera orbit
       const damp = 1 - Math.exp(-13 * dt);
       this.theta += (this.targetTheta - this.theta) * damp;
       this.phi += (this.targetPhi - this.phi) * damp;
       this.radius += (this.targetRadius - this.radius) * damp;
       this.applyCameraPosition();
 
-      // Update escaping arrow slither animations
+      // Update escaping flat ribbon slither animations
       for (let i = this.escapeAnims.length - 1; i >= 0; i--) {
         const anim = this.escapeAnims[i]!;
         anim.elapsed += dt;
         const p = Math.min(1, anim.elapsed / anim.duration);
-        // Smooth ease-in-quad acceleration so the ribbon glides smoothly off the cube
         const eased = p * p * (1.25 - 0.25 * p);
         const travel = eased * (anim.visual.path.restLength + ESCAPE_EXTENSION_UNITS * 0.85);
         updateArrowVisualAlongPath(anim.visual, travel);
 
-        // Fade out gently in final 35% of flight
         if (p > 0.62) {
           anim.visual.material.opacity = Math.max(0, 1 - (p - 0.62) / 0.38);
         }
@@ -1208,59 +1213,60 @@ export class CubeAwayScene3D {
         }
       }
 
-      // Update blocked clash lunges + crimson flash
+      // Update blocked clash lunges + crisp crimson flash
       for (let i = this.clashAnims.length - 1; i >= 0; i--) {
         const anim = this.clashAnims[i]!;
         anim.elapsed += dt;
         const p = Math.min(1, anim.elapsed / anim.duration);
-        // Quick forward lunge peaking at p = 0.28, springy recoil back to 0
-        const pulse = p < 0.28 ? Math.sin((p / 0.28) * Math.PI * 0.5) : Math.cos(((p - 0.28) / 0.72) * Math.PI * 0.5);
+        const pulse =
+          p < 0.28
+            ? Math.sin((p / 0.28) * Math.PI * 0.5)
+            : Math.cos(((p - 0.28) / 0.72) * Math.PI * 0.5);
         const offset = Math.max(0, pulse) * anim.lungeDist;
         updateArrowVisualAlongPath(anim.visual, offset);
 
         const flashWeight = Math.max(0, 1 - p * 1.15);
-        anim.visual.material.color.copy(anim.visual.baseColor).lerp(this.clashColor, flashWeight * 0.85);
-        anim.visual.material.emissive.copy(this.clashColor);
-        anim.visual.material.emissiveIntensity = flashWeight * 0.28;
+        anim.visual.material.color
+          .copy(anim.visual.baseColor)
+          .lerp(this.clashColor, flashWeight * 0.92);
 
         if (p >= 1) {
           updateArrowVisualAlongPath(anim.visual, 0);
           anim.visual.material.color.copy(anim.visual.baseColor);
-          anim.visual.material.emissive.setHex(0x000000);
-          anim.visual.material.emissiveIntensity = 0;
           anim.visual.state = 'idle';
           this.clashAnims.splice(i, 1);
         }
       }
 
-      // Update blocking cell crimson ring highlights
-      for (let i = this.clashRings.length - 1; i >= 0; i--) {
-        const ring = this.clashRings[i]!;
-        ring.elapsed += dt;
-        const p = Math.min(1, ring.elapsed / ring.duration);
-        const scale = 0.75 + p * 0.55;
-        ring.mesh.scale.set(scale, scale, 1);
-        ring.material.opacity = Math.max(0, (1 - p) * 0.92);
+      // Update blocking cell crimson ring + X markers
+      for (let i = this.clashMarkers.length - 1; i >= 0; i--) {
+        const marker = this.clashMarkers[i]!;
+        marker.elapsed += dt;
+        const p = Math.min(1, marker.elapsed / marker.duration);
+        const scale = 0.82 + p * 0.38;
+        marker.group.scale.set(scale, scale, 1);
+        marker.material.opacity = Math.max(0, (1 - p) * 0.96);
 
         if (p >= 1) {
-          this.fxGroup.remove(ring.mesh);
-          ring.mesh.geometry.dispose();
-          ring.material.dispose();
-          this.clashRings.splice(i, 1);
+          this.fxGroup.remove(marker.group);
+          for (const g of marker.geometries) g.dispose();
+          marker.material.dispose();
+          this.clashMarkers.splice(i, 1);
         }
       }
 
-      // Gentle pulse on hinted arrow + guide line
+      // Crisp graphic pulse on hinted arrow
       if (this.hintArrowId !== null) {
         const visual = this.arrowVisuals.get(this.hintArrowId);
         if (visual && visual.state === 'idle') {
-          const wave = 0.5 + 0.5 * Math.sin(this.clockTime * 5.2);
-          visual.material.emissive.copy(visual.hintEmissive);
-          visual.material.emissiveIntensity = 0.14 + wave * 0.22;
+          const wave = 0.5 + 0.5 * Math.sin(this.clockTime * 5.6);
+          visual.material.color
+            .copy(visual.baseColor)
+            .lerp(visual.hintHighlightColor, 0.35 + wave * 0.55);
         }
       }
 
-      // Stage clear confetti burst
+      // Stage clear flat confetti burst
       for (let i = this.particles.length - 1; i >= 0; i--) {
         const pt = this.particles[i]!;
         pt.elapsed += dt;
