@@ -39,9 +39,9 @@ function sanitizeRunState(raw: unknown): SavedRunState | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   const stageId = obj['stageId'];
-  const removed = obj['removedCubeIds'];
+  const removed = obj['removedArrowIds'];
   const moves = obj['moves'];
-  const blockedTaps = obj['blockedTaps'];
+  const clashes = obj['clashes'];
 
   if (typeof stageId !== 'number' || !Number.isInteger(stageId) || stageId < 1) {
     return null;
@@ -62,16 +62,14 @@ function sanitizeRunState(raw: unknown): SavedRunState | null {
     typeof moves === 'number' && Number.isInteger(moves) && moves >= cleanRemoved.length
       ? moves
       : cleanRemoved.length;
-  const cleanBlocked =
-    typeof blockedTaps === 'number' && Number.isInteger(blockedTaps) && blockedTaps >= 0
-      ? blockedTaps
-      : 0;
+  const cleanClashes =
+    typeof clashes === 'number' && Number.isInteger(clashes) && clashes >= 0 ? clashes : 0;
 
   return {
     stageId,
-    removedCubeIds: cleanRemoved,
+    removedArrowIds: cleanRemoved,
     moves: cleanMoves,
-    blockedTaps: cleanBlocked,
+    clashes: cleanClashes,
   };
 }
 
@@ -83,6 +81,11 @@ export function parseSaveData(rawJson: string | null): SaveData {
     const parsed: unknown = JSON.parse(rawJson);
     if (!parsed || typeof parsed !== 'object') return defaults;
     const obj = parsed as Record<string, unknown>;
+
+    // Clean schema version check: safely reset any incompatible older save (e.g. v1 voxel save)
+    if (obj['schemaVersion'] !== SAVE_SCHEMA_VERSION) {
+      return defaults;
+    }
 
     const currentStageId =
       typeof obj['currentStageId'] === 'number' &&

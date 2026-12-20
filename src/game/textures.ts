@@ -1,224 +1,104 @@
 import * as THREE from 'three';
-import { getCeramicSwatch, PALETTE_COUNT, type CeramicSwatch } from './palette';
+import {
+  CUBE_CORE_BASE_HEX,
+  CUBE_CORE_GRID_HEX,
+  CUBE_CORE_WELL_HEX,
+} from './palette';
 
-export interface CubeMaterialSet {
-  /** 6-face material array matching RoundedBoxGeometry groups (+X, -X, +Y, -Y, +Z, -Z). */
-  readonly materials: THREE.MeshStandardMaterial[];
-  dispose(): void;
-}
-
-const TEX_SIZE = 512;
-
-function drawCeramicBase(ctx: CanvasRenderingContext2D, swatch: CeramicSwatch): void {
-  ctx.fillStyle = swatch.bodyHex;
-  ctx.fillRect(0, 0, TEX_SIZE, TEX_SIZE);
-
-  // Subtle recessed glaze edge so every cube face separates crisply against adjacent cubes
-  const inset = 34;
-  const radius = 52;
-  ctx.strokeStyle = swatch.bevelHex;
-  ctx.lineWidth = 14;
+function roundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
-  ctx.roundRect(inset, inset, TEX_SIZE - inset * 2, TEX_SIZE - inset * 2, radius);
-  ctx.stroke();
-
-  // Gentle studio glaze top-left highlight line inside the recessed border
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-  ctx.lineWidth = 5;
-  ctx.beginPath();
-  ctx.roundRect(inset + 14, inset + 14, TEX_SIZE - (inset + 14) * 2, TEX_SIZE - (inset + 14) * 2, radius - 10);
-  ctx.stroke();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
 }
 
 /**
- * Side face texture (+X, -X, +Z, -Z).
- * Draws a bold, unmistakable upward arrow pointing toward canvas top (v = 1 -> local +Y).
+ * Generates and caches clean warm-alabaster N x N recessed grid textures for the
+ * solid cube core so straight escape rays along every row/column read effortlessly.
  */
-function createSideArrowTexture(swatch: CeramicSwatch, maxAnisotropy: number): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = TEX_SIZE;
-  canvas.height = TEX_SIZE;
-  const ctx = canvas.getContext('2d')!;
-
-  drawCeramicBase(ctx, swatch);
-
-  const cx = TEX_SIZE / 2;
-
-  const drawArrowPath = (offsetY: number) => {
-    ctx.beginPath();
-    // Solid wide arrow silhouette pointing straight up (toward +Y)
-    ctx.moveTo(cx, 110 + offsetY); // sharp apex
-    ctx.lineTo(cx + 124, 246 + offsetY); // right wing tip
-    ctx.lineTo(cx + 50, 246 + offsetY); // right inner notch
-    ctx.lineTo(cx + 50, 392 + offsetY); // right stem bottom
-    ctx.lineTo(cx - 50, 392 + offsetY); // left stem bottom
-    ctx.lineTo(cx - 50, 246 + offsetY); // left inner notch
-    ctx.lineTo(cx - 124, 246 + offsetY); // left wing tip
-    ctx.closePath();
-  };
-
-  // Subtle engraved drop shadow for crisp readability under angled skylight
-  ctx.save();
-  ctx.fillStyle = 'rgba(15, 18, 24, 0.18)';
-  ctx.lineJoin = 'round';
-  drawArrowPath(7);
-  ctx.fill();
-  ctx.restore();
-
-  // Primary high-contrast ceramic ink arrow
-  ctx.save();
-  ctx.fillStyle = swatch.arrowHex;
-  ctx.strokeStyle = swatch.arrowHex;
-  ctx.lineWidth = 14;
-  ctx.lineJoin = 'round';
-  drawArrowPath(0);
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
-
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = maxAnisotropy;
-  texture.needsUpdate = true;
-  return texture;
-}
-
-/**
- * Launch nose texture (+Y face — the face leading the cube's launch path).
- * Renders a crisp dot-inside-ring emblem ("pointing straight toward you").
- */
-function createFrontNoseTexture(swatch: CeramicSwatch, maxAnisotropy: number): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = TEX_SIZE;
-  canvas.height = TEX_SIZE;
-  const ctx = canvas.getContext('2d')!;
-
-  drawCeramicBase(ctx, swatch);
-
-  const cx = TEX_SIZE / 2;
-  const cy = TEX_SIZE / 2;
-
-  // Outer target ring
-  ctx.strokeStyle = swatch.arrowHex;
-  ctx.lineWidth = 26;
-  ctx.beginPath();
-  ctx.arc(cx, cy, 108, 0, Math.PI * 2);
-  ctx.stroke();
-
-  // Bold center point (arrow tip viewed head-on)
-  ctx.fillStyle = swatch.arrowHex;
-  ctx.beginPath();
-  ctx.arc(cx, cy, 46, 0, Math.PI * 2);
-  ctx.fill();
-
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = maxAnisotropy;
-  texture.needsUpdate = true;
-  return texture;
-}
-
-/**
- * Tail face texture (-Y face — opposite the launch nose).
- * Renders a restrained vector fletching cross ("pointing away from you").
- */
-function createBackTailTexture(swatch: CeramicSwatch, maxAnisotropy: number): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = TEX_SIZE;
-  canvas.height = TEX_SIZE;
-  const ctx = canvas.getContext('2d')!;
-
-  drawCeramicBase(ctx, swatch);
-
-  const cx = TEX_SIZE / 2;
-  const cy = TEX_SIZE / 2;
-  const arm = 76;
-
-  // Subtle ring
-  ctx.strokeStyle = swatch.subtleMarkHex;
-  ctx.lineWidth = 18;
-  ctx.beginPath();
-  ctx.arc(cx, cy, 106, 0, Math.PI * 2);
-  ctx.stroke();
-
-  // Cross fletching
-  ctx.strokeStyle = swatch.arrowHex;
-  ctx.lineWidth = 26;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(cx - arm, cy - arm);
-  ctx.lineTo(cx + arm, cy + arm);
-  ctx.moveTo(cx + arm, cy - arm);
-  ctx.lineTo(cx - arm, cy + arm);
-  ctx.stroke();
-
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = maxAnisotropy;
-  texture.needsUpdate = true;
-  return texture;
-}
-
-export class CubeMaterialCache {
-  private sets: CubeMaterialSet[] = [];
+export class CubeCoreTextureCache {
+  private readonly maxAnisotropy: number;
+  private readonly cache = new Map<number, THREE.CanvasTexture>();
 
   constructor(maxAnisotropy: number) {
-    const capped = Math.min(8, Math.max(1, maxAnisotropy));
-    for (let i = 0; i < PALETTE_COUNT; i++) {
-      const swatch = getCeramicSwatch(i);
-      const sideTex = createSideArrowTexture(swatch, capped);
-      const frontTex = createFrontNoseTexture(swatch, capped);
-      const backTex = createBackTailTexture(swatch, capped);
-
-      const makeMat = (map: THREE.CanvasTexture) =>
-        new THREE.MeshStandardMaterial({
-          map,
-          roughness: 0.42,
-          metalness: 0.04,
-          emissive: new THREE.Color(0x000000),
-          emissiveIntensity: 0,
-        });
-
-      const sideMat = makeMat(sideTex);
-      const frontMat = makeMat(frontTex);
-      const backMat = makeMat(backTex);
-
-      // Material index order matches RoundedBoxGeometry groups:
-      // 0:+X (side), 1:-X (side), 2:+Y (front nose), 3:-Y (back tail), 4:+Z (side), 5:-Z (side)
-      const materials = [sideMat, sideMat, frontMat, backMat, sideMat, sideMat];
-
-      this.sets.push({
-        materials,
-        dispose() {
-          sideMat.dispose();
-          frontMat.dispose();
-          backMat.dispose();
-          sideTex.dispose();
-          frontTex.dispose();
-          backTex.dispose();
-        },
-      });
-    }
+    this.maxAnisotropy = Math.min(Math.max(1, maxAnisotropy), 8);
   }
 
-  /**
-   * Returns a cloned material array per cube instance so individual cubes can
-   * independently highlight (hint pulse or collision flash) without sharing emissive state,
-   * while still sharing the underlying GPU textures.
-   */
-  createCubeMaterials(colorIndex: number): THREE.MeshStandardMaterial[] {
-    const safe = ((colorIndex % PALETTE_COUNT) + PALETTE_COUNT) % PALETTE_COUNT;
-    const base = this.sets[safe]!;
-    const side = base.materials[0]!.clone();
-    const front = base.materials[2]!.clone();
-    const back = base.materials[3]!.clone();
-    return [side, side, front, back, side, side];
+  getFaceGridTexture(gridSize: number): THREE.CanvasTexture {
+    const existing = this.cache.get(gridSize);
+    if (existing) return existing;
+
+    const size = 512;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+
+    if (ctx) {
+      // Base matte warm alabaster porcelain
+      ctx.fillStyle = CUBE_CORE_BASE_HEX;
+      ctx.fillRect(0, 0, size, size);
+
+      const cellPx = size / gridSize;
+      const pad = Math.max(3, cellPx * 0.065);
+      const cornerR = Math.max(4, cellPx * 0.13);
+
+      // Subtle recessed tile wells per grid cell
+      for (let gx = 0; gx < gridSize; gx++) {
+        for (let gy = 0; gy < gridSize; gy++) {
+          const x = gx * cellPx + pad;
+          const y = gy * cellPx + pad;
+          const w = cellPx - pad * 2;
+          const h = cellPx - pad * 2;
+
+          roundedRectPath(ctx, x, y, w, h, cornerR);
+          ctx.fillStyle = CUBE_CORE_WELL_HEX;
+          ctx.fill();
+
+          ctx.strokeStyle = CUBE_CORE_GRID_HEX;
+          ctx.lineWidth = Math.max(1.5, cellPx * 0.018);
+          ctx.stroke();
+
+          // Tiny subtle center dot helps eyes align long straight escape rays on empty cells
+          const cx = gx * cellPx + cellPx * 0.5;
+          const cy = gy * cellPx + cellPx * 0.5;
+          ctx.beginPath();
+          ctx.arc(cx, cy, Math.max(1.8, cellPx * 0.032), 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(130, 122, 108, 0.22)';
+          ctx.fill();
+        }
+      }
+
+      // Clean perimeter framing hairline near the face bevel
+      ctx.strokeStyle = 'rgba(165, 155, 138, 0.35)';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(1.5, 1.5, size - 3, size - 3);
+    }
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.anisotropy = this.maxAnisotropy;
+    texture.needsUpdate = true;
+
+    this.cache.set(gridSize, texture);
+    return texture;
   }
 
   dispose(): void {
-    for (const set of this.sets) {
-      set.dispose();
+    for (const tex of this.cache.values()) {
+      tex.dispose();
     }
-    this.sets = [];
+    this.cache.clear();
   }
 }

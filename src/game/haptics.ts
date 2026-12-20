@@ -90,13 +90,13 @@ export class HapticsEngine {
     }
   }
 
-  /** Crisp light tick when a cube launches clear. */
-  cubeClear(): void {
+  /** Crisp light tick when an arrow slithers clear off the cube. */
+  arrowClear(): void {
     this.pulse(11, true);
   }
 
-  /** Short double-thud when a cube bumps a blocker. */
-  cubeBlocked(): void {
+  /** Short double-thud when an arrow clashes against a blocker. */
+  arrowBlocked(): void {
     this.pulse([16, 26, 18], true);
   }
 

@@ -1,230 +1,194 @@
-import { castCubeRay, cellKey, computeBounds, findClearableCubes } from './board';
-import { getStage } from './stages';
+import {
+  buildOccupancyMap,
+  castArrowEscapeDirect,
+  cellKey,
+  listClearableArrows,
+} from './board';
+import { getStageDefinition } from './stages';
 import type {
-  CubeCell,
   GameSnapshot,
-  GridBounds,
   SavedRunState,
   StageDefinition,
+  SurfaceArrow,
   TapOutcome,
 } from './types';
 
-interface UndoEntry {
-  readonly cube: CubeCell;
-  readonly prevMoves: number;
-}
-
-/**
- * Pure TypeScript 3D Tap-Away gameplay engine (zero DOM or Three.js dependencies).
- */
 export class CubeAwayEngine {
   private stage: StageDefinition;
-  private cubesById = new Map<number, CubeCell>();
-  private cubesByPos = new Map<string, CubeCell>();
-  private stageBounds: GridBounds;
-  private undoStack: UndoEntry[] = [];
+  private activeArrows = new Map<number, SurfaceArrow>();
+  private occupancy = new Map<string, number>();
+  private undoStack: SurfaceArrow[] = [];
   private moves = 0;
-  private blockedTaps = 0;
-  private hintCubeId: number | null = null;
+  private clashes = 0;
+  private hintArrowId: number | null = null;
 
   constructor(initialStageId = 1) {
-    this.stage = getStage(initialStageId);
-    this.stageBounds = computeBounds(this.stage.cubes) ?? {
-      minX: 0,
-      maxX: 0,
-      minY: 0,
-      maxY: 0,
-      minZ: 0,
-      maxZ: 0,
-    };
-    this.resetStage();
+    this.stage = getStageDefinition(initialStageId);
+    this.rebuildBoard(this.stage.arrows);
+  }
+
+  private rebuildBoard(arrows: readonly SurfaceArrow[]): void {
+    this.activeArrows.clear();
+    for (const arrow of arrows) {
+      this.activeArrows.set(arrow.id, arrow);
+    }
+    this.occupancy = buildOccupancyMap(arrows);
   }
 
   loadStage(stageId: number): StageDefinition {
-    this.stage = getStage(stageId);
-    this.stageBounds = computeBounds(this.stage.cubes) ?? {
-      minX: 0,
-      maxX: 0,
-      minY: 0,
-      maxY: 0,
-      minZ: 0,
-      maxZ: 0,
-    };
-    this.resetStage();
+    this.stage = getStageDefinition(stageId);
+    this.undoStack = [];
+    this.moves = 0;
+    this.clashes = 0;
+    this.hintArrowId = null;
+    this.rebuildBoard(this.stage.arrows);
     return this.stage;
   }
 
-  resetStage(): void {
-    this.cubesById.clear();
-    this.cubesByPos.clear();
-    for (const cube of this.stage.cubes) {
-      this.cubesById.set(cube.id, cube);
-      this.cubesByPos.set(cellKey(cube.x, cube.y, cube.z), cube);
-    }
-    this.undoStack = [];
-    this.moves = 0;
-    this.blockedTaps = 0;
-    this.hintCubeId = null;
+  resetStage(): StageDefinition {
+    return this.loadStage(this.stage.id);
   }
 
   getStage(): StageDefinition {
     return this.stage;
   }
 
-  getActiveCubes(): CubeCell[] {
-    return Array.from(this.cubesById.values());
+  getActiveArrows(): SurfaceArrow[] {
+    return Array.from(this.activeArrows.values());
   }
 
-  getCube(cubeId: number): CubeCell | undefined {
-    return this.cubesById.get(cubeId);
+  getArrowById(arrowId: number): SurfaceArrow | undefined {
+    return this.activeArrows.get(arrowId);
   }
 
   isCleared(): boolean {
-    return this.cubesById.size === 0;
+    return this.activeArrows.size === 0;
   }
 
-  tapCube(cubeId: number): TapOutcome {
-    const cube = this.cubesById.get(cubeId);
-    if (!cube) {
+  tapArrow(arrowId: number): TapOutcome {
+    const arrow = this.activeArrows.get(arrowId);
+    if (!arrow) {
       return { kind: 'missing' };
     }
 
-    const ray = castCubeRay(this.cubesByPos, this.stageBounds, cube);
+    const ray = castArrowEscapeDirect(this.stage.gridSize, arrow, this.occupancy);
     if (!ray.clear) {
-      this.blockedTaps++;
+      this.moves += 1;
+      this.clashes += 1;
       return {
         kind: 'blocked',
-        cube,
+        arrow,
         blockerId: ray.blockerId,
-        blockerPos: ray.blockerPos,
-        distance: ray.distance,
+        hitCell: ray.hitCell,
+        freeSteps: ray.freeSteps,
       };
     }
 
-    const prevMoves = this.moves;
-    this.cubesById.delete(cube.id);
-    this.cubesByPos.delete(cellKey(cube.x, cube.y, cube.z));
-    this.moves++;
-    this.undoStack.push({ cube, prevMoves });
-    if (this.hintCubeId === cube.id) {
-      this.hintCubeId = null;
+    this.activeArrows.delete(arrow.id);
+    for (const cell of arrow.cells) {
+      this.occupancy.delete(cellKey(cell));
+    }
+    this.undoStack.push(arrow);
+    this.moves += 1;
+
+    if (this.hintArrowId === arrow.id) {
+      this.hintArrowId = null;
     }
 
+    const remaining = this.activeArrows.size;
     return {
       kind: 'cleared',
-      cube,
-      remaining: this.cubesById.size,
-      stageCleared: this.cubesById.size === 0,
+      arrow,
+      freeSteps: ray.freeSteps,
+      remaining,
+      stageCleared: remaining === 0,
     };
   }
 
-  undo(): CubeCell | null {
-    const entry = this.undoStack.pop();
-    if (!entry) return null;
+  undo(): SurfaceArrow | null {
+    const last = this.undoStack.pop();
+    if (!last) return null;
 
-    this.cubesById.set(entry.cube.id, entry.cube);
-    this.cubesByPos.set(cellKey(entry.cube.x, entry.cube.y, entry.cube.z), entry.cube);
-    this.moves = entry.prevMoves;
-    this.hintCubeId = null;
-    return entry.cube;
+    this.activeArrows.set(last.id, last);
+    for (const cell of last.cells) {
+      this.occupancy.set(cellKey(cell), last.id);
+    }
+    this.hintArrowId = null;
+    return last;
   }
 
-  getHint(): CubeCell | null {
-    if (this.cubesById.size === 0) {
-      this.hintCubeId = null;
-      return null;
-    }
-    const clearable = findClearableCubes(this.cubesById.values());
+  getHint(): SurfaceArrow | null {
+    const clearable = listClearableArrows(this.stage.gridSize, this.getActiveArrows());
     if (clearable.length === 0) {
-      this.hintCubeId = null;
+      this.hintArrowId = null;
       return null;
     }
 
-    // Cycle hint smoothly if player taps Hint again while one is already highlighted
-    if (this.hintCubeId !== null) {
-      const idx = clearable.findIndex((c) => c.id === this.hintCubeId);
-      if (idx >= 0 && clearable.length > 1) {
-        const next = clearable[(idx + 1) % clearable.length]!;
-        this.hintCubeId = next.id;
-        return next;
-      }
-    }
-
+    // Prefer longest clearable arrow so hints help untangle big blockers first
+    clearable.sort((a, b) => b.cells.length - a.cells.length || a.id - b.id);
     const chosen = clearable[0]!;
-    this.hintCubeId = chosen.id;
+    this.hintArrowId = chosen.id;
     return chosen;
   }
 
   clearHint(): void {
-    this.hintCubeId = null;
+    this.hintArrowId = null;
+  }
+
+  exportRunState(): SavedRunState {
+    return {
+      stageId: this.stage.id,
+      removedArrowIds: this.undoStack.map((a) => a.id),
+      moves: this.moves,
+      clashes: this.clashes,
+    };
+  }
+
+  restoreRunState(saved: SavedRunState): boolean {
+    if (saved.stageId !== this.stage.id) {
+      this.loadStage(saved.stageId);
+    } else {
+      this.resetStage();
+    }
+
+    for (const id of saved.removedArrowIds) {
+      const arrow = this.activeArrows.get(id);
+      if (!arrow) {
+        this.resetStage();
+        return false;
+      }
+      const ray = castArrowEscapeDirect(this.stage.gridSize, arrow, this.occupancy);
+      if (!ray.clear) {
+        this.resetStage();
+        return false;
+      }
+      this.activeArrows.delete(arrow.id);
+      for (const cell of arrow.cells) {
+        this.occupancy.delete(cellKey(cell));
+      }
+      this.undoStack.push(arrow);
+    }
+
+    this.moves = Math.max(saved.moves, saved.removedArrowIds.length);
+    this.clashes = Math.max(0, saved.clashes);
+    this.hintArrowId = null;
+    return true;
   }
 
   getSnapshot(): GameSnapshot {
     return {
       stageId: this.stage.id,
       stageName: this.stage.name,
-      stageSubtitle: this.stage.subtitle,
+      gridSize: this.stage.gridSize,
       isEndless: this.stage.isEndless,
-      totalCubes: this.stage.cubes.length,
-      remainingCubes: this.cubesById.size,
+      totalArrows: this.stage.arrows.length,
+      remainingArrows: this.activeArrows.size,
       moves: this.moves,
-      blockedTaps: this.blockedTaps,
+      clashes: this.clashes,
       canUndo: this.undoStack.length > 0,
       undoCount: this.undoStack.length,
-      hintCubeId: this.hintCubeId,
-      cleared: this.cubesById.size === 0,
+      hintArrowId: this.hintArrowId,
+      cleared: this.activeArrows.size === 0,
     };
-  }
-
-  exportRunState(): SavedRunState {
-    return {
-      stageId: this.stage.id,
-      removedCubeIds: this.undoStack.map((entry) => entry.cube.id),
-      moves: this.moves,
-      blockedTaps: this.blockedTaps,
-    };
-  }
-
-  /**
-   * Restores a saved mid-stage run by validating and replaying every removed cube ID.
-   * Rejects stale or tampered payloads cleanly without leaving partial state.
-   */
-  restoreRunState(saved: SavedRunState): boolean {
-    if (!Number.isInteger(saved.stageId) || saved.stageId < 1) {
-      return false;
-    }
-    const stage = getStage(saved.stageId);
-    const validIds = new Set(stage.cubes.map((c) => c.id));
-    const seen = new Set<number>();
-
-    for (const id of saved.removedCubeIds) {
-      if (!Number.isInteger(id) || !validIds.has(id) || seen.has(id)) {
-        return false;
-      }
-      seen.add(id);
-    }
-
-    this.loadStage(saved.stageId);
-    for (const id of saved.removedCubeIds) {
-      const cube = this.cubesById.get(id);
-      if (!cube) {
-        this.resetStage();
-        return false;
-      }
-      const prevMoves = this.moves;
-      this.cubesById.delete(cube.id);
-      this.cubesByPos.delete(cellKey(cube.x, cube.y, cube.z));
-      this.moves++;
-      this.undoStack.push({ cube, prevMoves });
-    }
-
-    if (Number.isInteger(saved.moves) && saved.moves >= this.undoStack.length) {
-      this.moves = saved.moves;
-    }
-    if (Number.isInteger(saved.blockedTaps) && saved.blockedTaps >= 0) {
-      this.blockedTaps = saved.blockedTaps;
-    }
-    this.hintCubeId = null;
-    return true;
   }
 }

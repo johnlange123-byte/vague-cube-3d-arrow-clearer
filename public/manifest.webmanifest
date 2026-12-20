@@ -1,7 +1,7 @@
 {
   "name": "Vague Cube 3D Arrow Clearer",
   "short_name": "Vague Cube",
-  "description": "Ad-free, paywall-free, haptic-only 3D directional voxel puzzle.",
+  "description": "Ad-free, paywall-free, haptic-only 3D cube arrow untangling puzzle.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

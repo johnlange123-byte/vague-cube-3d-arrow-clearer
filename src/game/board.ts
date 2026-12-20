@@ -1,174 +1,355 @@
+import { findAdjacentStep, LOCAL_DIR_DELTAS, stepSurface } from './surface';
 import {
-  DIR_VECTORS,
-  type CubeCell,
-  type GridBounds,
-  type RayCastResult,
+  ALL_LOCAL_DIRS,
+  type EscapeRayResult,
+  type LocalDir,
+  type SurfaceArrow,
+  type SurfaceCell,
 } from './types';
 
-export function cellKey(x: number, y: number, z: number): string {
-  return `${x},${y},${z}`;
+export function cellKey(cell: SurfaceCell): string {
+  return `${cell.face}:${cell.u}:${cell.v}`;
 }
 
-export function computeBounds(cubes: Iterable<CubeCell>): GridBounds | null {
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  let minZ = Infinity;
-  let maxZ = -Infinity;
-  let count = 0;
-
-  for (const c of cubes) {
-    count++;
-    if (c.x < minX) minX = c.x;
-    if (c.x > maxX) maxX = c.x;
-    if (c.y < minY) minY = c.y;
-    if (c.y > maxY) maxY = c.y;
-    if (c.z < minZ) minZ = c.z;
-    if (c.z > maxZ) maxZ = c.z;
-  }
-
-  if (count === 0) return null;
-  return { minX, maxX, minY, maxY, minZ, maxZ };
-}
-
-export function indexCubesByPos(cubes: Iterable<CubeCell>): Map<string, CubeCell> {
-  const map = new Map<string, CubeCell>();
-  for (const cube of cubes) {
-    map.set(cellKey(cube.x, cube.y, cube.z), cube);
+export function buildOccupancyMap(arrows: readonly SurfaceArrow[]): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const arrow of arrows) {
+    for (const cell of arrow.cells) {
+      map.set(cellKey(cell), arrow.id);
+    }
   }
   return map;
 }
 
 /**
- * Checks every integer grid cell strictly along `cube.dir` up to `bounds`.
- * Returns `{ clear: true }` if no cube lies along the launch ray, or details
- * about the nearest blocking cube along that ray.
+ * Computes the exact local direction at the arrow's head cell pointing away from
+ * `cells[len - 2]` through `cells[len - 1]`.
  */
-export function castCubeRay(
-  cubesByPos: ReadonlyMap<string, CubeCell>,
-  bounds: GridBounds,
-  cube: CubeCell
-): RayCastResult {
-  const [dx, dy, dz] = DIR_VECTORS[cube.dir];
-  let cx = cube.x + dx;
-  let cy = cube.y + dy;
-  let cz = cube.z + dz;
-  let distance = 1;
+export function computeHeadDir(gridSize: number, cells: readonly SurfaceCell[]): LocalDir {
+  if (cells.length < 2) {
+    throw new Error('Arrow must have at least 2 cells');
+  }
+  const prev = cells[cells.length - 2]!;
+  const head = cells[cells.length - 1]!;
+  const step = findAdjacentStep(gridSize, prev, head);
+  if (!step) {
+    throw new Error(
+      `Arrow neck (${prev.face}:${prev.u},${prev.v}) and head (${head.face}:${head.u},${head.v}) are not surface-adjacent`
+    );
+  }
+  return step.arriveDir;
+}
 
-  while (
-    cx >= bounds.minX &&
-    cx <= bounds.maxX &&
-    cy >= bounds.minY &&
-    cy <= bounds.maxY &&
-    cz >= bounds.minZ &&
-    cz <= bounds.maxZ
-  ) {
-    const blocker = cubesByPos.get(cellKey(cx, cy, cz));
-    if (blocker) {
+/**
+ * Validates arrow structural invariants (returns null if valid, or a descriptive error string).
+ */
+export function validateArrow(gridSize: number, arrow: SurfaceArrow): string | null {
+  if (arrow.cells.length < 2) {
+    return `Arrow ${arrow.id} has fewer than 2 cells (${arrow.cells.length})`;
+  }
+  const seen = new Set<string>();
+  for (let i = 0; i < arrow.cells.length; i++) {
+    const c = arrow.cells[i]!;
+    if (
+      c.face < 0 ||
+      c.face > 5 ||
+      !Number.isInteger(c.u) ||
+      !Number.isInteger(c.v) ||
+      c.u < 0 ||
+      c.u >= gridSize ||
+      c.v < 0 ||
+      c.v >= gridSize
+    ) {
+      return `Arrow ${arrow.id} cell[${i}] out of bounds: (${c.face},${c.u},${c.v})`;
+    }
+    const k = cellKey(c);
+    if (seen.has(k)) {
+      return `Arrow ${arrow.id} self-overlaps at ${k}`;
+    }
+    seen.add(k);
+    if (i > 0) {
+      const prev = arrow.cells[i - 1]!;
+      const adj = findAdjacentStep(gridSize, prev, c);
+      if (!adj) {
+        return `Arrow ${arrow.id} non-adjacent segment ${i - 1} -> ${i}`;
+      }
+    }
+  }
+  const expectedDir = computeHeadDir(gridSize, arrow.cells);
+  if (arrow.headDir !== expectedDir) {
+    return `Arrow ${arrow.id} headDir=${arrow.headDir} does not match expected ${expectedDir}`;
+  }
+  return null;
+}
+
+/**
+ * Lists all grid cells strictly ahead of `head` along `headDir` on `head.face`
+ * up to the face boundary.
+ */
+export function getEscapeRayCells(
+  gridSize: number,
+  head: SurfaceCell,
+  headDir: LocalDir
+): SurfaceCell[] {
+  const [du, dv] = LOCAL_DIR_DELTAS[headDir]!;
+  const ray: SurfaceCell[] = [];
+  let u = head.u + du;
+  let v = head.v + dv;
+  while (u >= 0 && u < gridSize && v >= 0 && v < gridSize) {
+    ray.push({ face: head.face, u, v });
+    u += du;
+    v += dv;
+  }
+  return ray;
+}
+
+/**
+ * Casts an arrow's straight escape ray on `head.face` along `headDir`.
+ * Any occupied cell along the ray (including an earlier body cell of the SAME arrow)
+ * blocks escape.
+ */
+export function castArrowEscape(
+  gridSize: number,
+  arrows: readonly SurfaceArrow[],
+  arrowId: number,
+  occupancy?: ReadonlyMap<string, number>
+): EscapeRayResult {
+  const arrow = arrows.find((a) => a.id === arrowId);
+  if (!arrow) {
+    throw new Error(`Arrow ${arrowId} not found`);
+  }
+  const occ = occupancy ?? buildOccupancyMap(arrows);
+  return castArrowEscapeDirect(gridSize, arrow, occ);
+}
+
+export function castArrowEscapeDirect(
+  gridSize: number,
+  arrow: SurfaceArrow,
+  occupancy: ReadonlyMap<string, number>
+): EscapeRayResult {
+  const head = arrow.cells[arrow.cells.length - 1]!;
+  const [du, dv] = LOCAL_DIR_DELTAS[arrow.headDir]!;
+  let u = head.u + du;
+  let v = head.v + dv;
+  let freeSteps = 0;
+
+  while (u >= 0 && u < gridSize && v >= 0 && v < gridSize) {
+    const blockerId = occupancy.get(`${head.face}:${u}:${v}`);
+    if (blockerId !== undefined) {
       return {
         clear: false,
-        blockerId: blocker.id,
-        blockerPos: { x: blocker.x, y: blocker.y, z: blocker.z },
-        distance,
+        blockerId,
+        hitCell: { face: head.face, u, v },
+        freeSteps,
       };
     }
-    cx += dx;
-    cy += dy;
-    cz += dz;
-    distance++;
+    freeSteps++;
+    u += du;
+    v += dv;
   }
 
-  return { clear: true };
+  return { clear: true, freeSteps };
 }
 
-/**
- * Convenience raycast for standalone cube collections (e.g., tests or hints).
- */
-export function castCubeRayInList(
-  cubes: readonly CubeCell[],
-  cubeId: number
-): RayCastResult | null {
-  const bounds = computeBounds(cubes);
-  if (!bounds) return null;
-  const byPos = indexCubesByPos(cubes);
-  const target = cubes.find((c) => c.id === cubeId);
-  if (!target) return null;
-  return castCubeRay(byPos, bounds, target);
-}
-
-/**
- * Returns all cubes whose ray to infinity is currently unobstructed,
- * sorted deterministically by ascending `id`.
- */
-export function findClearableCubes(cubes: Iterable<CubeCell>): CubeCell[] {
-  const list = Array.isArray(cubes) ? (cubes as CubeCell[]) : Array.from(cubes);
-  const bounds = computeBounds(list);
-  if (!bounds) return [];
-  const byPos = indexCubesByPos(list);
-  const clearable: CubeCell[] = [];
-
-  for (const cube of list) {
-    if (castCubeRay(byPos, bounds, cube).clear) {
-      clearable.push(cube);
+export function listClearableArrows(
+  gridSize: number,
+  arrows: readonly SurfaceArrow[]
+): SurfaceArrow[] {
+  const occ = buildOccupancyMap(arrows);
+  const clearable: SurfaceArrow[] = [];
+  for (const arrow of arrows) {
+    if (castArrowEscapeDirect(gridSize, arrow, occ).clear) {
+      clearable.push(arrow);
     }
   }
-
-  clearable.sort((a, b) => a.id - b.id);
   return clearable;
 }
 
 /**
- * Exact deterministic greedy peel solver for 3D Tap-Away.
- *
- * Because removing a cube strictly unblocks other rays (monotonicity / confluence),
- * greedily peeling all currently clearable cubes is exact: a peel order clearing the
- * entire board exists if and only if greedy peeling clears every cube.
- *
- * Returns the peel order of cube IDs if solvable, or `null` if deadlocked.
+ * Exact confluent peel solver: because removing a clear arrow only frees cells,
+ * greedy peeling finds a valid peel order iff the board is solvable.
  */
-export function solvePeelOrder(cubes: readonly CubeCell[]): number[] | null {
-  if (cubes.length === 0) return [];
-  const bounds = computeBounds(cubes);
-  if (!bounds) return [];
+export function solvePeelOrder(
+  gridSize: number,
+  arrows: readonly SurfaceArrow[]
+): number[] | null {
+  const remaining = new Map<number, SurfaceArrow>();
+  const occ = new Map<string, number>();
 
-  const remaining = new Map<string, CubeCell>();
-  for (const cube of cubes) {
-    const key = cellKey(cube.x, cube.y, cube.z);
-    if (remaining.has(key)) {
-      throw new Error(`Duplicate cube coordinate at (${cube.x}, ${cube.y}, ${cube.z})`);
+  for (const arrow of arrows) {
+    remaining.set(arrow.id, arrow);
+    for (const cell of arrow.cells) {
+      const k = cellKey(cell);
+      if (occ.has(k)) {
+        // Overlapping cells are invalid boards
+        return null;
+      }
+      occ.set(k, arrow.id);
     }
-    remaining.set(key, cube);
   }
 
   const order: number[] = [];
-
   while (remaining.size > 0) {
-    const wave: CubeCell[] = [];
-    for (const cube of remaining.values()) {
-      if (castCubeRay(remaining, bounds, cube).clear) {
-        wave.push(cube);
+    let progressed = false;
+    const ids = Array.from(remaining.keys()).sort((a, b) => a - b);
+    for (const id of ids) {
+      const arrow = remaining.get(id);
+      if (!arrow) continue;
+      if (castArrowEscapeDirect(gridSize, arrow, occ).clear) {
+        order.push(id);
+        remaining.delete(id);
+        for (const cell of arrow.cells) {
+          occ.delete(cellKey(cell));
+        }
+        progressed = true;
       }
     }
-
-    if (wave.length === 0) {
+    if (!progressed) {
       return null;
-    }
-
-    wave.sort((a, b) => a.id - b.id);
-    for (const cube of wave) {
-      remaining.delete(cellKey(cube.x, cube.y, cube.z));
-      order.push(cube.id);
     }
   }
 
   return order;
 }
 
+export function verifyBoardSolvable(gridSize: number, arrows: readonly SurfaceArrow[]): boolean {
+  return solvePeelOrder(gridSize, arrows) !== null;
+}
+
 /**
- * Provable 0-booster solvability check.
- * Returns `true` iff every cube on the board can be cleared without boosters.
+ * Counts how many simultaneous peel waves are needed to empty the board
+ * (higher wave count = deeper interlocking dependency chain).
  */
-export function verifyBoardSolvable(cubes: readonly CubeCell[]): boolean {
-  return solvePeelOrder(cubes) !== null;
+export function countPeelWaves(gridSize: number, arrows: readonly SurfaceArrow[]): number {
+  const remaining = new Map<number, SurfaceArrow>();
+  const occ = new Map<string, number>();
+  for (const arrow of arrows) {
+    remaining.set(arrow.id, arrow);
+    for (const cell of arrow.cells) {
+      occ.set(cellKey(cell), arrow.id);
+    }
+  }
+
+  let waves = 0;
+  while (remaining.size > 0) {
+    const waveIds: number[] = [];
+    for (const arrow of remaining.values()) {
+      if (castArrowEscapeDirect(gridSize, arrow, occ).clear) {
+        waveIds.push(arrow.id);
+      }
+    }
+    if (waveIds.length === 0) return -1;
+    waves++;
+    for (const id of waveIds) {
+      const arrow = remaining.get(id)!;
+      remaining.delete(id);
+      for (const cell of arrow.cells) {
+        occ.delete(cellKey(cell));
+      }
+    }
+  }
+  return waves;
+}
+
+export function isMultiFaceArrow(arrow: SurfaceArrow): boolean {
+  if (arrow.cells.length < 2) return false;
+  const firstFace = arrow.cells[0]!.face;
+  for (let i = 1; i < arrow.cells.length; i++) {
+    if (arrow.cells[i]!.face !== firstFace) return true;
+  }
+  return false;
+}
+
+/**
+ * Greedy surface graph coloring so orthogonally touching arrows (including across
+ * 90-degree cube edges!) pick distinct enamel colors and stay effortlessly readable.
+ */
+export function assignGraphColors(
+  gridSize: number,
+  arrows: readonly SurfaceArrow[],
+  paletteCount: number,
+  seedOffset = 0
+): SurfaceArrow[] {
+  const occ = buildOccupancyMap(arrows);
+  const orthoAdj = new Map<number, Set<number>>();
+  const diagAdj = new Map<number, Set<number>>();
+
+  for (const arrow of arrows) {
+    orthoAdj.set(arrow.id, new Set<number>());
+    diagAdj.set(arrow.id, new Set<number>());
+  }
+
+  for (const arrow of arrows) {
+    const oSet = orthoAdj.get(arrow.id)!;
+    const dSet = diagAdj.get(arrow.id)!;
+    for (const cell of arrow.cells) {
+      for (const d of ALL_LOCAL_DIRS) {
+        const next = stepSurface(gridSize, cell, d).cell;
+        const neighborId = occ.get(cellKey(next));
+        if (neighborId !== undefined && neighborId !== arrow.id) {
+          oSet.add(neighborId);
+        }
+      }
+      // Same-face diagonal neighbors as soft separation preference
+      for (const [du, dv] of [
+        [1, 1],
+        [1, -1],
+        [-1, 1],
+        [-1, -1],
+      ] as const) {
+        const nu = cell.u + du;
+        const nv = cell.v + dv;
+        if (nu >= 0 && nu < gridSize && nv >= 0 && nv < gridSize) {
+          const neighborId = occ.get(`${cell.face}:${nu}:${nv}`);
+          if (neighborId !== undefined && neighborId !== arrow.id && !oSet.has(neighborId)) {
+            dSet.add(neighborId);
+          }
+        }
+      }
+    }
+  }
+
+  // Order arrows by highest orthogonal degree first for clean coloring
+  const ordered = [...arrows].sort((a, b) => {
+    const degDiff = (orthoAdj.get(b.id)?.size ?? 0) - (orthoAdj.get(a.id)?.size ?? 0);
+    if (degDiff !== 0) return degDiff;
+    return b.cells.length - a.cells.length || a.id - b.id;
+  });
+
+  const assigned = new Map<number, number>();
+  const colorCounts = new Array<number>(paletteCount).fill(0);
+
+  for (const arrow of ordered) {
+    const orthoUsed = new Set<number>();
+    const diagUsed = new Set<number>();
+    for (const nId of orthoAdj.get(arrow.id)!) {
+      const c = assigned.get(nId);
+      if (c !== undefined) orthoUsed.add(c);
+    }
+    for (const nId of diagAdj.get(arrow.id)!) {
+      const c = assigned.get(nId);
+      if (c !== undefined) diagUsed.add(c);
+    }
+
+    let bestColor = 0;
+    let bestScore = Infinity;
+    for (let i = 0; i < paletteCount; i++) {
+      const color = (i + seedOffset) % paletteCount;
+      const orthoPenalty = orthoUsed.has(color) ? 1000 : 0;
+      const diagPenalty = diagUsed.has(color) ? 40 : 0;
+      const balancePenalty = colorCounts[color]! * 3;
+      const score = orthoPenalty + diagPenalty + balancePenalty;
+      if (score < bestScore) {
+        bestScore = score;
+        bestColor = color;
+      }
+    }
+    assigned.set(arrow.id, bestColor);
+    colorCounts[bestColor] = colorCounts[bestColor]! + 1;
+  }
+
+  return arrows.map((arrow) => ({
+    ...arrow,
+    colorIndex: assigned.get(arrow.id) ?? 0,
+  }));
 }

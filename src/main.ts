@@ -18,6 +18,8 @@ class CubeAwayApp {
   private stageTitleEl!: HTMLDivElement;
   private remainingEl!: HTMLSpanElement;
   private movesEl!: HTMLSpanElement;
+  private clashesSepEl!: HTMLSpanElement;
+  private clashesEl!: HTMLSpanElement;
   private progressFillEl!: HTMLDivElement;
   private hapticsBtn!: HTMLButtonElement;
   private undoBtn!: HTMLButtonElement;
@@ -44,13 +46,17 @@ class CubeAwayApp {
     this.root = root;
     this.save = loadSaveData();
     this.haptics = new HapticsEngine(this.save.hapticsEnabled, true);
-    this.engine = new CubeAwayEngine(this.save.currentStageId);
 
-    // Restore an in-progress run if it matches the active stage cleanly
+    const urlStage = this.readStageParam();
+    const initialStageId = urlStage ?? this.save.currentStageId;
+    this.engine = new CubeAwayEngine(initialStageId);
+
+    // Restore an in-progress run if it matches the active stage cleanly (and no URL override)
     if (
+      urlStage === null &&
       this.save.activeRun &&
       this.save.activeRun.stageId === this.save.currentStageId &&
-      this.save.activeRun.removedCubeIds.length > 0
+      this.save.activeRun.removedArrowIds.length > 0
     ) {
       const ok = this.engine.restoreRunState(this.save.activeRun);
       if (ok && this.engine.isCleared()) {
@@ -64,13 +70,27 @@ class CubeAwayApp {
     const viewport = this.buildDom();
 
     this.scene3d = new CubeAwayScene3D(viewport, {
-      onTapCube: (cubeId) => this.handleCubeTap(cubeId),
+      onTapArrow: (arrowId) => this.handleArrowTap(arrowId),
       onUserOrbit: () => this.dismissGestureCue(),
     });
 
-    this.scene3d.loadBoard(this.engine.getStage().cubes, this.engine.getActiveCubes(), true);
+    const stage = this.engine.getStage();
+    this.scene3d.loadBoard(stage.gridSize, this.engine.getActiveArrows(), true);
     this.syncHud();
     this.registerServiceWorker();
+  }
+
+  private readStageParam(): number | null {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const raw = params.get('stage');
+      if (!raw) return null;
+      const n = Number(raw);
+      if (Number.isInteger(n) && n >= 1) return n;
+    } catch {
+      // Ignore invalid URL environments
+    }
+    return null;
   }
 
   private buildDom(): HTMLDivElement {
@@ -78,7 +98,7 @@ class CubeAwayApp {
 
     const viewport = document.createElement('div');
     viewport.className = 'stage-viewport';
-    viewport.setAttribute('aria-label', '3D puzzle board');
+    viewport.setAttribute('aria-label', '3D arrow cube puzzle');
     this.root.appendChild(viewport);
 
     // Top HUD
@@ -101,12 +121,17 @@ class CubeAwayApp {
     meta.className = 'stage-meta';
 
     this.remainingEl = document.createElement('span');
-    const sep = document.createElement('span');
-    sep.className = 'meta-sep';
-    sep.textContent = '·';
+    const sep1 = document.createElement('span');
+    sep1.className = 'meta-sep';
+    sep1.textContent = '·';
     this.movesEl = document.createElement('span');
 
-    meta.append(this.remainingEl, sep, this.movesEl);
+    this.clashesSepEl = document.createElement('span');
+    this.clashesSepEl.className = 'meta-sep';
+    this.clashesSepEl.textContent = '·';
+    this.clashesEl = document.createElement('span');
+
+    meta.append(this.remainingEl, sep1, this.movesEl, this.clashesSepEl, this.clashesEl);
     identity.append(this.stageTitleEl, meta);
 
     const topActions = document.createElement('div');
@@ -143,7 +168,7 @@ class CubeAwayApp {
     // Subtle gesture hint
     this.gestureCueEl = document.createElement('div');
     this.gestureCueEl.className = this.cueDismissed ? 'gesture-cue is-hidden' : 'gesture-cue';
-    this.gestureCueEl.textContent = 'Tap a block to clear · Drag to rotate';
+    this.gestureCueEl.textContent = 'Tap an arrow to clear · Drag to rotate';
     this.root.appendChild(this.gestureCueEl);
 
     // Bottom HUD action bar
@@ -342,7 +367,8 @@ class CubeAwayApp {
     const completedEndless = this.save.completedStages.filter(
       (id) => id > HANDCRAFTED_STAGE_COUNT
     );
-    const highest = completedEndless.length > 0 ? Math.max(...completedEndless) : HANDCRAFTED_STAGE_COUNT;
+    const highest =
+      completedEndless.length > 0 ? Math.max(...completedEndless) : HANDCRAFTED_STAGE_COUNT;
     return highest + 1;
   }
 
@@ -352,28 +378,23 @@ class CubeAwayApp {
     this.gestureCueEl.classList.add('is-hidden');
   }
 
-  private handleCubeTap(cubeId: number): void {
-    const outcome = this.engine.tapCube(cubeId);
+  private handleArrowTap(arrowId: number): void {
+    const outcome = this.engine.tapArrow(arrowId);
     if (outcome.kind === 'missing') return;
 
     this.dismissGestureCue();
 
     if (outcome.kind === 'blocked') {
-      this.haptics.cubeBlocked();
-      this.scene3d.animateCubeBlocked(
-        outcome.cube.id,
-        outcome.blockerId,
-        outcome.cube.dir,
-        outcome.distance
-      );
+      this.haptics.arrowBlocked();
+      this.scene3d.animateArrowBlocked(outcome.arrow.id, outcome.hitCell, outcome.freeSteps);
       this.saveActiveRun();
       this.syncHud();
       return;
     }
 
-    // Clearable cube launched
-    this.scene3d.animateCubeClear(outcome.cube);
-    this.scene3d.setHintCube(this.engine.getSnapshot().hintCubeId);
+    // Clearable arrow slithers off the cube
+    this.scene3d.animateArrowClear(outcome.arrow.id);
+    this.scene3d.setHintArrow(this.engine.getSnapshot().hintArrowId);
 
     if (outcome.stageCleared) {
       this.haptics.stageWin();
@@ -389,7 +410,7 @@ class CubeAwayApp {
         this.openWinModal();
       }, 540);
     } else {
-      this.haptics.cubeClear();
+      this.haptics.arrowClear();
       this.saveActiveRun();
       this.syncHud();
     }
@@ -399,8 +420,8 @@ class CubeAwayApp {
     const restored = this.engine.undo();
     if (!restored) return;
     this.haptics.uiTap();
-    this.scene3d.restoreCube(restored);
-    this.scene3d.setHintCube(null);
+    this.scene3d.restoreArrow(restored);
+    this.scene3d.setHintArrow(null);
     this.saveActiveRun();
     this.syncHud();
   }
@@ -409,7 +430,7 @@ class CubeAwayApp {
     const hinted = this.engine.getHint();
     if (!hinted) return;
     this.haptics.uiTap();
-    this.scene3d.setHintCube(hinted.id);
+    this.scene3d.setHintArrow(hinted.id);
     this.syncHud();
   }
 
@@ -424,8 +445,8 @@ class CubeAwayApp {
       this.winTimerId = null;
     }
     this.haptics.uiTap();
-    this.engine.resetStage();
-    this.scene3d.loadBoard(this.engine.getStage().cubes, this.engine.getActiveCubes(), true);
+    const stage = this.engine.resetStage();
+    this.scene3d.loadBoard(stage.gridSize, this.engine.getActiveArrows(), true);
     this.saveActiveRun();
     this.syncHud();
   }
@@ -445,8 +466,8 @@ class CubeAwayApp {
       this.winTimerId = null;
     }
     this.haptics.uiTap();
-    this.engine.loadStage(stageId);
-    this.scene3d.loadBoard(this.engine.getStage().cubes, this.engine.getActiveCubes(), true);
+    const stage = this.engine.loadStage(stageId);
+    this.scene3d.loadBoard(stage.gridSize, this.engine.getActiveArrows(), true);
     this.save = {
       ...this.save,
       currentStageId: stageId,
@@ -461,7 +482,7 @@ class CubeAwayApp {
     this.save = {
       ...this.save,
       currentStageId: run.stageId,
-      activeRun: run.removedCubeIds.length > 0 ? run : null,
+      activeRun: run.removedArrowIds.length > 0 ? run : null,
     };
     persistSaveData(this.save);
   }
@@ -471,20 +492,33 @@ class CubeAwayApp {
     const prefix = snap.isEndless ? '' : `Stage ${snap.stageId} · `;
     this.stageTitleEl.textContent = `${prefix}${snap.stageName}`;
 
-    this.remainingEl.textContent = `${snap.remainingCubes} left`;
-    this.remainingEl.dataset['remaining'] = String(snap.remainingCubes);
+    this.remainingEl.textContent = `${snap.remainingArrows} left`;
+    this.remainingEl.dataset['remaining'] = String(snap.remainingArrows);
 
     const moveWord = snap.moves === 1 ? 'move' : 'moves';
     this.movesEl.textContent = `${snap.moves} ${moveWord}`;
     this.movesEl.dataset['moves'] = String(snap.moves);
 
+    if (snap.clashes > 0) {
+      const clashWord = snap.clashes === 1 ? 'clash' : 'clashes';
+      this.clashesSepEl.textContent = '·';
+      this.clashesEl.textContent = `${snap.clashes} ${clashWord}`;
+      this.clashesSepEl.style.display = '';
+      this.clashesEl.style.display = '';
+    } else {
+      this.clashesSepEl.textContent = '';
+      this.clashesEl.textContent = '';
+      this.clashesSepEl.style.display = 'none';
+      this.clashesEl.style.display = 'none';
+    }
+
     const clearedRatio =
-      snap.totalCubes > 0 ? (snap.totalCubes - snap.remainingCubes) / snap.totalCubes : 0;
+      snap.totalArrows > 0 ? (snap.totalArrows - snap.remainingArrows) / snap.totalArrows : 0;
     this.progressFillEl.style.transform = `scaleX(${Math.max(0, Math.min(1, clearedRatio))})`;
 
     this.undoBtn.disabled = !snap.canUndo || snap.cleared;
     this.hintBtn.disabled = snap.cleared;
-    this.hintBtn.classList.toggle('is-highlighted', snap.hintCubeId !== null);
+    this.hintBtn.classList.toggle('is-highlighted', snap.hintArrowId !== null);
 
     // Update haptics button icon cleanly
     const hapticsOn = this.haptics.isEnabled();
@@ -537,7 +571,7 @@ class CubeAwayApp {
       const info = document.createElement('div');
       info.className = 'stage-card-meta';
       info.textContent =
-        best !== undefined ? `${meta.cubeCount} blocks · Best ${best}` : `${meta.cubeCount} blocks`;
+        best !== undefined ? `${meta.arrowCount} arrows · Best ${best}` : `${meta.arrowCount} arrows`;
 
       card.append(top, name, info);
       card.addEventListener('click', () => {
@@ -552,7 +586,7 @@ class CubeAwayApp {
     const nextEndless = this.getNextEndlessStageId();
     const endlessNumber = nextEndless - HANDCRAFTED_STAGE_COUNT;
     this.endlessBtnTitleEl.textContent = `Endless #${endlessNumber}`;
-    this.endlessBtnSubEl.textContent = 'Seeded 3D sculptures with guaranteed peel solutions';
+    this.endlessBtnSubEl.textContent = 'Seeded multi-face arrow cubes with guaranteed solutions';
 
     this.stagesBackdrop.classList.add('is-open');
     this.stagesBackdrop.setAttribute('aria-hidden', 'false');
